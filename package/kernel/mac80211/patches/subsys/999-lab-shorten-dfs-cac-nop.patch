@@ -1,0 +1,25 @@
+From: Chen Minqiang <ptpt52@gmail.com>
+Date: Fri, 3 Apr 2026 20:33:35 +0800
+Subject: [PATCH] mac80211: add lab DFS CAC/NOP hack
+
+Shorten the DFS CAC wait time to 10 seconds and the NOP time to 1 minute
+for lab/development builds.
+
+This mirrors the existing local CAC hack as a standalone mac80211
+package patch.
+
+Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
+---
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -162,8 +162,8 @@ enum ieee80211_channel_flags {
+ #define IEEE80211_CHAN_NO_HT40 \
+ 	(IEEE80211_CHAN_NO_HT40PLUS | IEEE80211_CHAN_NO_HT40MINUS)
+ 
+-#define IEEE80211_DFS_MIN_CAC_TIME_MS		60000
+-#define IEEE80211_DFS_MIN_NOP_TIME_MS		(30 * 60 * 1000)
++#define IEEE80211_DFS_MIN_CAC_TIME_MS		10000
++#define IEEE80211_DFS_MIN_NOP_TIME_MS		(1 * 60 * 1000)
+ 
+ /**
+  * struct ieee80211_channel - channel definition
