@@ -1,0 +1,29 @@
+From: Jihong Min <hurryman2212@gmail.com>
+Date: Sun, 17 May 2026 20:15:00 +0900
+Subject: [PATCH] fw4: resolve bonding lower devices for flowtable offload
+
+fw4 resolves bridge and VLAN lower devices before creating the flowtable
+device set. Treat bonding devices the same way, otherwise a bridge member
+that is a bond master leaves bond0 in the hardware offload flowtable. That
+prevents per-port offload drivers from seeing the real physical devices.
+
+Use the same recursive resolution as bridge and VLAN members so that
+wireless ports reached through a bond inherit the WDS prefix policy.
+
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -492,7 +492,11 @@ function resolve_lower_devices(devstatus, devname, use_prefix, seen) {
+ 		let devtype = devstatus[devname]?.devtype ??
+ 			match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1];
+ 
++		if (fs.access(`/sys/class/net/${devname}/bonding`))
++			devtype = 'bonding';
++
+ 		switch (devtype) {
++		case 'bonding':
+ 		case 'vlan':
+ 		case 'bridge':
+ 			let lower = [];
