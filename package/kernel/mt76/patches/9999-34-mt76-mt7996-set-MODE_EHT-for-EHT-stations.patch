@@ -1,0 +1,26 @@
+From: Jihong Min <hurryman2212@gmail.com>
+Date: Wed, 20 May 2026 07:14:53 +0900
+Subject: [PATCH] wifi: mt76: mt7996: set MODE_EHT for EHT stations
+
+mt7996_mcu_sta_rate_ctrl_tlv() marks HE-capable stations with MODE_HE but
+never sets MODE_EHT, so firmware has to infer an EHT peer from the other
+station records instead of the rate-control input.
+
+Set MODE_EHT for EHT-capable stations.
+
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+---
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -4274,6 +4274,10 @@
+ 			ra->af = le16_get_bits(link_sta->he_6ghz_capa.capa,
+ 					       IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP);
+ 	}
++
++	if (link_sta->eht_cap.has_eht)
++		ra->supp_mode |= MODE_EHT;
++
+ 	ra->sta_cap = cpu_to_le32(cap);
+ 
+ 	memset(ra->rx_rcpi, INIT_RCPI, sizeof(ra->rx_rcpi));
