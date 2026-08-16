@@ -1,0 +1,175 @@
+From: dsanke <dsanke1997@gmail.com>
+Date: Tue, 25 Aug 2026 04:50:36 +0800
+Subject: [PATCH] net: airoha: Fix QDMA TX locking and port accounting
+
+Use spin_lock_irq() for the shared QDMA TX queue lock in the TX NAPI
+poll, the ring cleanup and the xmit path so the completion path stays
+safe when it runs from interrupt context.
+
+Map the SerDes ping-pong ports (0x0-0x1 and 0x7) to GDM1 on both EN7581
+and AN7583, widen the RX IRQ0 bank pin mask so the NPU queues stay
+subscribed, and add per-queue RX/TX counters.
+
+Signed-off-by: dsanke <dsanke1997@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c |   31 +++++++++++++++++++------------
+ drivers/net/ethernet/airoha/airoha_eth.h |   14 +++++++++++++-
+ 2 files changed, 32 insertions(+), 13 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -987,11 +987,13 @@
+ 					     false);
+ 
+ 		done++;
++		q->count.rx.rx_count++;
+ 		napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+ 		continue;
+ free_frag:
+ 		if (q->skb) {
++			q->count.rx.rx_error_count++;
+ 			dev_kfree_skb(q->skb);
+ 			q->skb = NULL;
+ 		}
+@@ -1251,12 +1253,13 @@
+ 		q = &qdma->q_tx[qid];
+ 		if (!q->ndesc)
+ 			continue;
++		q->count.tx.tx_count++;
+ 
+ 		index = FIELD_GET(IRQ_DESC_IDX_MASK, val);
+ 		if (index >= q->ndesc)
+ 			continue;
+ 
+-		spin_lock_bh(&q->lock);
++		spin_lock_irq(&q->lock);
+ 
+ 		if (!q->queued)
+ 			goto unlock;
+@@ -1306,7 +1309,7 @@
+ 		}
+ 
+ unlock:
+-		spin_unlock_bh(&q->lock);
++		spin_unlock_irq(&q->lock);
+ 	}
+ 
+ 	if (done) {
+@@ -1439,7 +1442,7 @@
+ 		if (!q->ndesc)
+ 			continue;
+ 
+-		spin_lock_bh(&q->lock);
++		spin_lock_irq(&q->lock);
+ 
+ 		q->flushing = true;
+ 		for (j = 0; j < q->ndesc; j++) {
+@@ -1484,7 +1487,7 @@
+ 		airoha_qdma_rmw(qdma, REG_TX_DMA_IDX(i), TX_RING_DMA_IDX_MASK,
+ 				FIELD_PREP(TX_RING_DMA_IDX_MASK, index));
+ 
+-		spin_unlock_bh(&q->lock);
++		spin_unlock_irq(&q->lock);
+ 	}
+ }
+ 
+@@ -2675,7 +2678,7 @@
+ 	if (WARN_ON_ONCE(!q->ndesc))
+ 		goto error;
+ 
+-	spin_lock_bh(&q->lock);
++	spin_lock_irq(&q->lock);
+ 
+ 	if (q->flushing)
+ 		goto error_unlock;
+@@ -2687,7 +2690,7 @@
+ 		/* not enough space in the queue */
+ 		netif_tx_stop_queue(txq);
+ 		q->txq_stopped = true;
+-		spin_unlock_bh(&q->lock);
++		spin_unlock_irq(&q->lock);
+ 		rcu_read_unlock();
+ 
+ 		return NETDEV_TX_BUSY;
+@@ -2754,7 +2757,7 @@
+ 				TX_RING_CPU_IDX_MASK,
+ 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
+ 
+-	spin_unlock_bh(&q->lock);
++	spin_unlock_irq(&q->lock);
+ 	rcu_read_unlock();
+ 
+ 	return NETDEV_TX_OK;
+@@ -2764,7 +2767,7 @@
+ 		airoha_unmap_xmit_buf(dev->eth, e);
+ 	list_splice(&tx_list, &q->tx_list);
+ error_unlock:
+-	spin_unlock_bh(&q->lock);
++	spin_unlock_irq(&q->lock);
+ error:
+ 	dev_kfree_skb_any(skb);
+ 	netdev->stats.tx_dropped++;
+@@ -4341,8 +4344,10 @@
+ 
+ 	*dev = 0;
+ 	switch (sport) {
+-	case 0x10 ... 0x14:
+-		*port = 0; /* GDM1 */
++	case 0x0 ... 0x1:	/* pingpong */
++	case 0x7:		/* npu pingpong */
++	case 0x10 ... 0x14:	/* GDM1 */
++		*port = 0;
+ 		break;
+ 	case 0x2 ... 0x4:
+ 		*port = sport - 1;
+@@ -4422,8 +4427,10 @@
+ 
+ 	*dev = 0;
+ 	switch (sport) {
+-	case 0x10 ... 0x14:
+-		*port = 0; /* GDM1 */
++	case 0x0 ... 0x1:	/* pingpong */
++	case 0x7:		/* npu pingpong */
++	case 0x10 ... 0x14:	/* GDM1 */
++		*port = 0;
+ 		break;
+ 	case 0x2 ... 0x4:
+ 		*port = sport - 1;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -205,6 +205,17 @@
+ 	u16 dma_len;
+ };
+ 
++union airoha_qdma_count {
++	struct {
++		u32 rx_count;
++		u32 rx_error_count;
++	} rx;
++	struct {
++		u32 tx_count;
++		u32 tx_error_count;
++	} tx;
++};
++
+ struct airoha_queue {
+ 	struct airoha_qdma *qdma;
+ 
+@@ -227,6 +238,7 @@
+ 	struct sk_buff *skb;
+ 
+ 	struct list_head tx_list;
++	union airoha_qdma_count count;
+ };
+ 
+ struct airoha_tx_irq_queue {
+@@ -552,7 +564,7 @@
+ };
+ 
+ /* RX queue to IRQ mapping: BIT(q) in IRQ(n) */
+-#define RX_IRQ0_BANK_PIN_MASK			0x839f
++#define RX_IRQ0_BANK_PIN_MASK			0xbb9f
+ #define RX_IRQ1_BANK_PIN_MASK			0xffe00000
+ #define RX_IRQ2_BANK_PIN_MASK			0x20
+ #define RX_IRQ3_BANK_PIN_MASK			0x40
