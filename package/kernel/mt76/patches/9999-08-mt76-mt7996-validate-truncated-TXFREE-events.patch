@@ -1,0 +1,48 @@
+From: dsanke <dsanke1997@gmail.com>
+Date: Sun, 23 Aug 2026 10:03:40 +0800
+Subject: [PATCH] wifi: mt76: mt7996: validate truncated TXFREE events
+
+MT7996 firmware can report a TXFREE MSDU count that extends past the
+event payload. The parser only checks that the current cursor has not
+crossed the end pointer, so it can read a partial dword and it reads the
+version word before validating that the 8-byte header is present. A
+version 7 pair skip can also read the next dword without ensuring it is
+fully inside the event.
+
+Validate the event header and every parsed dword before reading it,
+including the version 7 pair dword, and break out of the parser loop
+when a truncated event is seen so the already-collected free list is
+still cleaned up.
+
+Signed-off-by: dsanke <dsanke1997@gmail.com>
+---
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1577,6 +1577,9 @@
+ 		mt76_queue_tx_cleanup(dev, phy3->q_tx[MT_TXQ_BE], false);
+ 	}
+ 
++	if (WARN_ON_ONCE(len < 2 * sizeof(*tx_free)))
++		return;
++
+ 	ver = le32_get_bits(tx_free[1], MT_TXFREE1_VER);
+ 	if (WARN_ON_ONCE(ver < 5))
+ 		return;
+@@ -1586,7 +1589,7 @@
+ 		u32 msdu, info;
+ 		u8 i;
+ 
+-		if (WARN_ON_ONCE((void *)cur_info >= end))
++		if (WARN_ON_ONCE((void *)(cur_info + 1) > end))
+ 			break;
+ 		/* 1'b1: new wcid pair.
+ 		 * 1'b0: msdu_id with the same 'wcid pair' as above.
+@@ -1632,7 +1635,7 @@
+ 			}
+ next:
+ 			/* ver 7 has a new DW with pair = 1, skip it */
+-			if (ver == 7 && ((void *)(cur_info + 1) < end) &&
++			if (ver == 7 && ((void *)(cur_info + 2) <= end) &&
+ 			    (le32_to_cpu(*(cur_info + 1)) & MT_TXFREE_INFO_PAIR))
+ 				cur_info++;
+ 			continue;
