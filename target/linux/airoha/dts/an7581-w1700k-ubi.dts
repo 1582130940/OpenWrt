@@ -97,6 +97,11 @@
 	};
 };
 
+&gdm4 {
+	nvmem-cells = <&lan_mac 4>;
+	nvmem-cell-names = "mac-address";
+};
+
 &uart2 {
 	status = "okay";
 	pinctrl-names = "default";
