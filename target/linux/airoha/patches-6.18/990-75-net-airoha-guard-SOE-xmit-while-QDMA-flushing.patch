@@ -1,0 +1,32 @@
+From 6117098309452c641af4458a0f7c02888b026fb6 Mon Sep 17 00:00:00 2001
+From: Lorenzo Bianconi <lorenzo@kernel.org>
+Date: Sat, 20 Jun 2026 17:04:51 +0200
+Subject: [PATCH] net: airoha: guard the SOE transmit path while QDMA is flushing
+
+The shared-QDMA flush in airoha_qdma_tx_cleanup() runs with the TX DMA
+engine disabled. A frame submitted through the SOE provider reaches
+airoha_qdma_xmit_skb() without passing the Ethernet xmit guard, so it can
+race the teardown and hand the hardware a descriptor on a stopped ring.
+
+Refuse the transmit with -EBUSY while the ring is flushing.
+
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c |    6 ++++++
+ 1 file changed, 6 insertions(+), 0 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3043,6 +3043,12 @@
+ 
+ 	spin_lock_irq(&q->lock);
+ 
++	if (q->flushing) {
++		spin_unlock_irq(&q->lock);
++		rcu_read_unlock();
++		return -EBUSY;
++	}
++
+ 	txq = skb_get_tx_queue(netdev, skb);
+ 	nr_frags = 1 + skb_shinfo(skb)->nr_frags;
+ 	if (q->queued + nr_frags >= q->ndesc) {
