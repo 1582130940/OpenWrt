@@ -105,6 +105,12 @@
 	nvmem-cell-names = "mac-address";
 };
 
+&pcie2 {
+	/* PCIe2 may be probed before PCIe0 has released PERST. */
+	airoha,wait-for-pcie0-perst;
+	airoha,scu = <&scuclk>;
+};
+
 &uart2 {
 	status = "okay";
 	pinctrl-names = "default";
