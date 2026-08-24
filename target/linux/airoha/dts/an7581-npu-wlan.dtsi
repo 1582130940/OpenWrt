@@ -21,20 +21,25 @@
 		reg = <0x0 0x8cc00000 0x0 0x4000000>;
 	};
 
+	/*
+	 * The MT7996 NPU firmware clears 0xe000 bytes of TX buffer-ID state
+	 * at this base during WLAN init, so keep the region larger than that:
+	 * a 0x6800 region let the clear spill 0x7800 bytes into npu_ba.
+	 */
 	npu_txbufid: npu-txbufid@90c00000 {
 		no-map;
-		reg = <0x0 0x90c00000 0x0 0x6800>;
+		reg = <0x0 0x90c00000 0x0 0x10000>;
 	};
 
-	npu_ba: npu-ba@90c06800 {
+	npu_ba: npu-ba@90c10000 {
 		no-map;
-		reg = <0x0 0x90c06800 0x0 0x200000>;
+		reg = <0x0 0x90c10000 0x0 0x200000>;
 	};
 };
 
 &npu {
-	memory-region = <&npu_binary>, <&npu_pkt>, <&npu_txpkt>,
-			<&npu_txbufid>, <&npu_ba>;
-	memory-region-names = "binary", "pkt", "tx-pkt",
+	memory-region = <&npu_binary>, <&npu_mbox>, <&npu_pkt>,
+			<&npu_txpkt>, <&npu_txbufid>, <&npu_ba>;
+	memory-region-names = "binary", "mbox", "pkt", "tx-pkt",
 			      "tx-bufid", "ba";
 };
