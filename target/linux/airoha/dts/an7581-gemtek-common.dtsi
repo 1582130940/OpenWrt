@@ -268,6 +268,10 @@
 &pcie2 {
 	status = "okay";
 
+	/* PCIe2 may be probed before PCIe0 has released PERST. */
+	airoha,wait-for-pcie0-perst;
+	airoha,scu = <&scuclk>;
+
 	pinctrl-names = "default";
 	pinctrl-0 = <&pcie2_rst_pins>;
 };
