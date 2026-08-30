@@ -56,6 +56,8 @@
 };
 
 &phy5 {
+	realtek,sds-mode = <0x88c6>;
+
 	leds {
 		#address-cells = <1>;
 		#size-cells = <0>;
