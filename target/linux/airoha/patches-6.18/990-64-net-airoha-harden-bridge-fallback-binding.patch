@@ -1,0 +1,604 @@
+From: dsanke <dsanke1997@gmail.com>
+Date: Mon, 31 Aug 2026 16:23:07 +0800
+Subject: [PATCH] net: airoha: harden bridge fallback binding
+
+The PPE bridge-FDB fallback could bind host-destined frames, collide with
+unrelated FOE entries, or leave hardware entries pointing at a stale
+egress path.  Make the exclusion explicit and verify the skb tuple before
+binding, dissect early NPU/WED RX skbs from their Ethernet header, and
+track the lifetime of direct fallback subflows.
+
+Never bind frames destined to the local host: compare the destination
+MAC against the ingress interface and bridge master, treat an
+incompletely initialised skb as local, and refuse both the bridge
+fallback and the L2 binding for local frames.  Skip the fallback when
+the FDB resolves the destination to the same ingress interface.
+
+Only commit the bridge subflow when the skb 5-tuple matches the FOE entry
+being bound.  The PPE check runs before eth_type_trans() on the NPU/WED
+RX path, so initialize the protocol and network header from the Ethernet
+frame while dissecting and restore them afterwards.
+
+Allocate a tracked subflow for direct binds, store the actual committed
+hardware entry, and keep references to the resolved egress netdev and
+destination MAC.  Remove matching entries from netdev down/unregister
+events and bridge FDB delete events, and clean all direct entries during
+PPE exit.
+
+Co-developed-by: naoki66 <naoki66@qq.com>
+Signed-off-by: dsanke <dsanke1997@gmail.com>
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -11,9 +11,11 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
++#include <net/flow_dissector.h>
+ #include <net/ipv6.h>
+ #include <net/pkt_cls.h>
+ #include <net/route.h>
++#include <net/switchdev.h>
+ 
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+@@ -817,7 +819,14 @@
+ {
+ 	lockdep_assert_held(&ppe_lock);
+ 
+-	hlist_del_init(&e->list);
++	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
++		if (e->direct_dev)
++			hlist_del_init(&e->list);
++		else
++			hlist_del_init(&e->l2_subflow_node);
++	} else {
++		hlist_del_init(&e->list);
++	}
+ 	if (e->hash != 0xffff) {
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+@@ -826,7 +835,10 @@
+ 		e->hash = 0xffff;
+ 	}
+ 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+-		hlist_del_init(&e->l2_subflow_node);
++		if (e->direct_dev) {
++			dev_put(e->direct_dev);
++			e->direct_dev = NULL;
++		}
+ 		kfree(e);
+ 	}
+ }
+@@ -861,11 +873,12 @@
+ static int
+ airoha_ppe_foe_commit_subflow(struct airoha_ppe *ppe,
+ 			      const struct airoha_foe_entry *bridge,
+-			      u32 hash, bool rx_wlan)
++			      u32 hash, bool rx_wlan,
++			      struct airoha_foe_entry *bound)
+ {
+ 	u32 mask = AIROHA_FOE_IB1_BIND_PACKET_TYPE | AIROHA_FOE_IB1_BIND_UDP;
+ 	struct airoha_foe_entry *hwe_p, hwe;
+-	int type;
++	int err, type;
+ 
+ 	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe_p)
+@@ -894,7 +907,11 @@
+ 	}
+ 
+ 	hwe.bridge.data = bridge->bridge.data;
+-	return airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	err = airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	if (!err && bound)
++		memcpy(bound, &hwe, sizeof(*bound));
++
++	return err;
+ }
+ 
+ static int
+@@ -909,7 +926,8 @@
+ 	if (!f)
+ 		return -ENOMEM;
+ 
+-	err = airoha_ppe_foe_commit_subflow(ppe, &e->data, hash, rx_wlan);
++	err = airoha_ppe_foe_commit_subflow(ppe, &e->data, hash, rx_wlan,
++					      &f->data);
+ 	if (err) {
+ 		kfree(f);
+ 		return err;
+@@ -922,6 +940,40 @@
+ 	return 0;
+ }
+ 
++static int
++airoha_ppe_foe_commit_direct_subflow(struct airoha_ppe *ppe,
++				     const struct airoha_foe_entry *bridge,
++				     struct net_device *egress,
++				     const u8 *dest_addr,
++				     u32 hash, u32 index, bool rx_wlan)
++{
++	struct airoha_flow_table_entry *f;
++	int err;
++
++	f = kzalloc(sizeof(*f), GFP_ATOMIC);
++	if (!f) {
++		dev_put(egress);
++		return -ENOMEM;
++	}
++
++	f->direct_dev = egress;
++	ether_addr_copy(f->direct_addr, dest_addr);
++	err = airoha_ppe_foe_commit_subflow(ppe, bridge, hash, rx_wlan,
++					      &f->data);
++	if (err) {
++		f->direct_dev = NULL;
++		dev_put(egress);
++		kfree(f);
++		return err;
++	}
++
++	f->type = FLOW_TYPE_L2_SUBFLOW;
++	f->hash = hash;
++	hlist_add_head(&f->list, &ppe->foe_flow[index]);
++
++	return 0;
++}
++
+ static bool
+ airoha_ppe_foe_prepare_bridge_subflow_dev(struct airoha_ppe *ppe,
+ 					  struct net_device *dev,
+@@ -985,7 +1037,9 @@
+ static bool
+ airoha_ppe_foe_prepare_bridge_subflow(struct airoha_ppe *ppe,
+ 				      struct sk_buff *skb,
+-				      struct airoha_foe_entry *hwe)
++				      struct airoha_foe_entry *hwe,
++				      struct net_device **direct_dev,
++				      u8 *direct_addr)
+ {
+ 	struct net_device_path_stack stack;
+ 	struct net_device_path_ctx ctx;
+@@ -996,12 +1050,15 @@
+ 	u16 vid, proto;
+ 	int err, i;
+ 
++	*direct_dev = NULL;
++
+ 	if (!is_valid_ether_addr(eh->h_source) ||
+ 	    !is_valid_ether_addr(eh->h_dest))
+ 		return false;
+ 
+ 	ether_addr_copy(data.eth.h_dest, eh->h_dest);
+ 	ether_addr_copy(data.eth.h_source, eh->h_source);
++	ether_addr_copy(direct_addr, eh->h_dest);
+ 
+ 	if (!skb->dev)
+ 		return false;
+@@ -1016,6 +1073,25 @@
+ 	if (!master)
+ 		return false;
+ 
++	/* Never bind frames destined to the local host (the router itself)
++	 * into the PPE: management traffic (LuCI/SSH/SCP) must always be
++	 * punted to the CPU.  The bridge FDB happens to report no forward
++	 * path for the bridge's own MAC, but make the exclusion explicit so
++	 * a stray FDB/PPE classification can never offload host-bound flows
++	 * into hardware and black-hole them.
++	 *
++	 * Note: skb->pkt_type cannot be used here.  On the NPU/WED and wired
++	 * DMA RX paths the skb is built by napi_build_skb() and pkt_type
++	 * keeps its PACKET_HOST default until eth_type_trans() classifies
++	 * the frame later in __netif_receive_skb_core(), i.e. after the PPE
++	 * check already ran.  Every uplink frame would therefore look
++	 * host-destined and the bridge fallback would never fire.
++	 */
++	if (ether_addr_equal(eh->h_dest, master->dev_addr)) {
++		dev_put(master);
++		return false;
++	}
++
+ 	rcu_read_lock();
+ 	memset(&ctx, 0, sizeof(ctx));
+ 	ctx.dev = master;
+@@ -1073,15 +1149,140 @@
+ 		dev_put(master);
+ 		return false;
+ 	}
++	/* Same-interface forwarding (intra-BSS on an AP, or a port self-loop
++	 * on a GDM netdev) stays in the software/WLAN datapath: binding it to
++	 * a WDMA/GDM egress would fight the 802.11/bridge driver path.
++	 */
++	if (egress == skb->dev) {
++		rcu_read_unlock();
++		dev_put(master);
++		return false;
++	}
+ 	dev_hold(egress);
+ 	rcu_read_unlock();
+ 
+ 	dev_put(master);
+ 	err = airoha_ppe_foe_prepare_bridge_subflow_dev(ppe, egress, &data,
+ 							hwe);
+-	dev_put(egress);
++	if (!err) {
++		dev_put(egress);
++		return false;
++	}
+ 
+-	return err;
++	*direct_dev = egress;
++	return true;
++}
++
++static bool airoha_ppe_flow_keys(struct sk_buff *skb,
++				 struct flow_keys *keys)
++{
++	__be16 protocol = skb->protocol;
++	u16 network_header = skb->network_header;
++	struct ethhdr _eh, *eh;
++	bool ret;
++
++	if (protocol)
++		return skb_flow_dissect_flow_keys(skb, keys, 0);
++
++	/* NPU/WED invokes the PPE callback before eth_type_trans(), so the
++	 * translated Ethernet header is present while the protocol metadata
++	 * needed by the flow dissector is not.
++	 */
++	if (skb_mac_header(skb) != skb->data)
++		return false;
++
++	eh = skb_header_pointer(skb, 0, sizeof(_eh), &_eh);
++	if (!eh)
++		return false;
++
++	skb->protocol = eh->h_proto;
++	skb_set_network_header(skb, ETH_HLEN);
++
++	ret = skb_flow_dissect_flow_keys(skb, keys, 0);
++
++	skb->protocol = protocol;
++	skb->network_header = network_header;
++
++	return ret;
++}
++
++static bool airoha_ppe_foe_entry_match_skb(struct airoha_foe_entry *hwe,
++					   struct sk_buff *skb)
++{
++	struct flow_keys keys;
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++
++	switch (type) {
++	case PPE_PKT_TYPE_IPV4_HNAPT:
++	case PPE_PKT_TYPE_IPV4_ROUTE: {
++		const struct airoha_foe_ipv4_tuple *t = &hwe->ipv4.orig_tuple;
++
++		if (!airoha_ppe_flow_keys(skb, &keys))
++			return false;
++		if (keys.basic.n_proto != htons(ETH_P_IP))
++			return false;
++		if (t->src_ip != be32_to_cpu(keys.addrs.v4addrs.src) ||
++		    t->dest_ip != be32_to_cpu(keys.addrs.v4addrs.dst))
++			return false;
++		if (type == PPE_PKT_TYPE_IPV4_ROUTE)
++			return t->protocol == keys.basic.ip_proto;
++		if (keys.basic.ip_proto != IPPROTO_TCP &&
++		    keys.basic.ip_proto != IPPROTO_UDP)
++			return true;
++		return t->src_port == ntohs(keys.ports.src) &&
++		       t->dest_port == ntohs(keys.ports.dst);
++	}
++	case PPE_PKT_TYPE_IPV6_ROUTE_3T:
++	case PPE_PKT_TYPE_IPV6_ROUTE_5T: {
++		const struct airoha_foe_ipv6 *ip6 = &hwe->ipv6;
++		int i;
++
++		if (!airoha_ppe_flow_keys(skb, &keys))
++			return false;
++		if (keys.basic.n_proto != htons(ETH_P_IPV6))
++			return false;
++		for (i = 0; i < 4; i++) {
++			if (ip6->src_ip[i] != be32_to_cpu(keys.addrs.v6addrs.src.s6_addr32[i]) ||
++			    ip6->dest_ip[i] != be32_to_cpu(keys.addrs.v6addrs.dst.s6_addr32[i]))
++				return false;
++		}
++		if (type == PPE_PKT_TYPE_IPV6_ROUTE_3T)
++			return true;
++		if (keys.basic.ip_proto != IPPROTO_TCP &&
++		    keys.basic.ip_proto != IPPROTO_UDP)
++			return true;
++		return ip6->src_port == ntohs(keys.ports.src) &&
++		       ip6->dest_port == ntohs(keys.ports.dst);
++	}
++	default:
++		return true;
++	}
++}
++
++static bool airoha_ppe_foe_skb_is_local(const struct sk_buff *skb)
++{
++	struct net_device *master;
++	const struct ethhdr *eh;
++	bool local;
++
++	/* The NPU/WED RX paths run the PPE check before eth_type_trans(), so
++	 * treat an incompletely initialised skb as local rather than letting
++	 * it enable the bridge fallback.
++	 */
++	if (!skb->dev || !skb_mac_header_was_set(skb))
++		return true;
++
++	eh = eth_hdr(skb);
++	if (ether_addr_equal_64bits(eh->h_dest, skb->dev->dev_addr))
++		return true;
++
++	rcu_read_lock();
++	master = airoha_ppe_foe_get_bridge_master_rcu(skb->dev);
++	local = master &&
++		ether_addr_equal_64bits(eh->h_dest, master->dev_addr);
++	rcu_read_unlock();
++
++	return local;
+ }
+ 
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+@@ -1092,13 +1293,20 @@
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_bridge br = {};
+ 	struct airoha_foe_entry *hwe;
++	struct net_device *bridge_dev = NULL;
++	u8 bridge_addr[ETH_ALEN] = {};
+ 	bool commit_done = false;
+ 	bool bridge_ready = false;
++	bool local;
+ 	struct hlist_node *n;
+ 	u32 index, state;
+ 
+-	bridge_ready = airoha_ppe_foe_prepare_bridge_subflow(ppe, skb,
+-							     &bridge_hwe);
++	local = airoha_ppe_foe_skb_is_local(skb);
++	if (!local)
++		bridge_ready = airoha_ppe_foe_prepare_bridge_subflow(ppe, skb,
++								     &bridge_hwe,
++								     &bridge_dev,
++								     bridge_addr);
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+@@ -1110,6 +1318,9 @@
+ 	if (state == AIROHA_FOE_STATE_BIND)
+ 		goto unlock;
+ 
++	pr_debug_ratelimited("airoha_ppe: unbind hit hash=%04x rx_wlan=%d state=%u bridge=%d\n",
++			     hash, rx_wlan, state, bridge_ready);
++
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+@@ -1125,6 +1336,8 @@
+ 			continue;
+ 
+ 		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
++		pr_debug_ratelimited("airoha_ppe: commit flow hash=%04x rx_wlan=%d\n",
++				     hash, rx_wlan);
+ 		commit_done = true;
+ 		e->hash = hash;
+ 	}
+@@ -1132,15 +1345,37 @@
+ 	if (commit_done)
+ 		goto unlock;
+ 
++	/* Management traffic addressed to the router itself must stay in the
++	 * software path: binding it to a hardware egress black-holes it.
++	 */
++	if (local)
++		goto unlock;
++
++	if (!airoha_ppe_foe_entry_match_skb(hwe, skb)) {
++		pr_debug_ratelimited("airoha_ppe: skip bridge bind at hash %04x (tuple mismatch)\n",
++				     hash);
++		goto unlock;
++	}
++
+ 	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+ 	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+ 				   airoha_l2_flow_table_params);
+-	if (e)
++	if (e) {
+ 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
+-	else if (bridge_ready)
+-		airoha_ppe_foe_commit_subflow(ppe, &bridge_hwe, hash, rx_wlan);
++		if (bridge_dev) {
++			dev_put(bridge_dev);
++			bridge_dev = NULL;
++		}
++	} else if (bridge_ready && bridge_dev) {
++		airoha_ppe_foe_commit_direct_subflow(ppe, &bridge_hwe,
++							 bridge_dev, bridge_addr,
++							 hash, index, rx_wlan);
++		bridge_dev = NULL;
++	}
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
++	if (bridge_dev)
++		dev_put(bridge_dev);
+ }
+ 
+ static int
+@@ -1793,6 +2028,117 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
+ 
++static void airoha_ppe_remove_direct_flows_dev(struct airoha_ppe *ppe,
++					       struct net_device *dev)
++{
++	int num_entries = airoha_ppe_get_total_num_entries(ppe);
++	struct airoha_flow_table_entry *e;
++	struct hlist_node *n;
++	int i;
++
++	spin_lock_bh(&ppe_lock);
++
++	for (i = 0; i < num_entries; i++) {
++		hlist_for_each_entry_safe(e, n, &ppe->foe_flow[i], list) {
++			if (e->type != FLOW_TYPE_L2_SUBFLOW || !e->direct_dev ||
++			    e->direct_dev != dev)
++				continue;
++
++			airoha_ppe_foe_remove_flow(ppe, e);
++		}
++	}
++
++	spin_unlock_bh(&ppe_lock);
++}
++
++static void
++airoha_ppe_remove_direct_flows_fdb(struct airoha_ppe *ppe,
++				   struct net_device *dev, const u8 *addr)
++{
++	int num_entries = airoha_ppe_get_total_num_entries(ppe);
++	struct airoha_flow_table_entry *e;
++	struct hlist_node *n;
++	int i;
++
++	spin_lock_bh(&ppe_lock);
++
++	for (i = 0; i < num_entries; i++) {
++		hlist_for_each_entry_safe(e, n, &ppe->foe_flow[i], list) {
++			if (e->type != FLOW_TYPE_L2_SUBFLOW || !e->direct_dev ||
++			    e->direct_dev != dev ||
++			    !ether_addr_equal(e->direct_addr, addr))
++				continue;
++
++			airoha_ppe_foe_remove_flow(ppe, e);
++		}
++	}
++
++	spin_unlock_bh(&ppe_lock);
++}
++
++static void airoha_ppe_remove_direct_flows(struct airoha_ppe *ppe)
++{
++	int num_entries = airoha_ppe_get_total_num_entries(ppe);
++	struct airoha_flow_table_entry *e;
++	struct hlist_node *n;
++	int i;
++
++	spin_lock_bh(&ppe_lock);
++
++	for (i = 0; i < num_entries; i++) {
++		hlist_for_each_entry_safe(e, n, &ppe->foe_flow[i], list) {
++			if (e->type == FLOW_TYPE_L2_SUBFLOW && e->direct_dev)
++				airoha_ppe_foe_remove_flow(ppe, e);
++		}
++	}
++
++	spin_unlock_bh(&ppe_lock);
++}
++
++static int airoha_ppe_netdev_event(struct notifier_block *nb,
++				   unsigned long event, void *ptr)
++{
++	struct airoha_ppe *ppe = container_of(nb, struct airoha_ppe,
++					      netdev_notifier);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++
++	switch (event) {
++	case NETDEV_GOING_DOWN:
++	case NETDEV_DOWN:
++	case NETDEV_UNREGISTER:
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
++
++	airoha_ppe_remove_direct_flows_dev(ppe, dev);
++
++	return NOTIFY_DONE;
++}
++
++static int airoha_ppe_switchdev_event(struct notifier_block *nb,
++				       unsigned long event, void *ptr)
++{
++	struct airoha_ppe *ppe = container_of(nb, struct airoha_ppe,
++					      switchdev_notifier);
++	struct switchdev_notifier_info *info = ptr;
++	struct switchdev_notifier_fdb_info *fdb_info;
++	struct net_device *dev;
++
++	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE || !info || !info->dev)
++		return NOTIFY_DONE;
++
++	dev = info->dev;
++	fdb_info = container_of(info, struct switchdev_notifier_fdb_info, info);
++	if (!fdb_info->addr || is_multicast_ether_addr(fdb_info->addr) ||
++	    fdb_info->is_local)
++		return NOTIFY_DONE;
++
++	airoha_ppe_remove_direct_flows_fdb(ppe, dev, fdb_info->addr);
++
++	return NOTIFY_DONE;
++}
++
+ int airoha_ppe_init(struct airoha_eth *eth)
+ {
+ 	int foe_size, err, ppe_num_stats_entries;
+@@ -1854,8 +2200,22 @@
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
+ 
++	ppe->netdev_notifier.notifier_call = airoha_ppe_netdev_event;
++	err = register_netdevice_notifier(&ppe->netdev_notifier);
++	if (err)
++		goto error_debugfs_remove;
++
++	ppe->switchdev_notifier.notifier_call = airoha_ppe_switchdev_event;
++	err = register_switchdev_notifier(&ppe->switchdev_notifier);
++	if (err)
++		goto error_netdev_notifier;
++
+ 	return 0;
+ 
++error_netdev_notifier:
++	unregister_netdevice_notifier(&ppe->netdev_notifier);
++error_debugfs_remove:
++	debugfs_remove(ppe->debugfs_dir);
+ error_l2_flow_table_destroy:
+ 	rhashtable_destroy(&ppe->l2_flows);
+ error_flow_table_destroy:
+@@ -1868,6 +2228,10 @@
+ {
+ 	struct airoha_npu *npu;
+ 
++	unregister_switchdev_notifier(&eth->ppe->switchdev_notifier);
++	unregister_netdevice_notifier(&eth->ppe->netdev_notifier);
++	airoha_ppe_remove_direct_flows(eth->ppe);
++
+ 	mutex_lock(&flow_offload_mutex);
+ 
+ 	npu = rcu_replace_pointer(eth->npu, NULL,
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -544,6 +544,8 @@
+ 	};
+ 
+ 	struct hlist_node l2_subflow_node; /* PPE L2 subflow entry */
++	struct net_device *direct_dev; /* direct fallback egress owner */
++	u8 direct_addr[ETH_ALEN]; /* destination MAC owned by direct fallback */
+ 	u32 hash;
+ 
+ 	struct airoha_foe_stats64 stats;
+@@ -656,6 +658,9 @@
+ 	struct hlist_head *foe_flow;
+ 	u16 *foe_check_time;
+ 
++	struct notifier_block netdev_notifier;
++	struct notifier_block switchdev_notifier;
++
+ 	struct airoha_foe_stats *foe_stats;
+ 	dma_addr_t foe_stats_dma;
+ 
