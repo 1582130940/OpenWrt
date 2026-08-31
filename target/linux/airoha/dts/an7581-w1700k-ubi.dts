@@ -57,6 +57,7 @@
 
 &phy5 {
 	realtek,sds-mode = <0x88c6>;
+	realtek,patch-rtk-serdes;
 
 	leds {
 		#address-cells = <1>;
@@ -79,6 +80,8 @@
 };
 
 &phy8 {
+	realtek,patch-rtk-serdes;
+
 	leds {
 		#address-cells = <1>;
 		#size-cells = <0>;
