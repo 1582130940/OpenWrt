@@ -336,6 +336,7 @@
 			// interrupts = <22 IRQ_TYPE_LEVEL_LOW>;
 			tx-polarity = <PHY_POL_INVERT>;
 			rx-polarity = <PHY_POL_INVERT>;
+			realtek,patch-rtk-serdes;
 		};
 
 		phy8: ethernet-phy@8 {
@@ -348,6 +349,7 @@
 			// interrupts = <23 IRQ_TYPE_LEVEL_LOW>;
 			tx-polarity = <PHY_POL_INVERT>;
 			rx-polarity = <PHY_POL_INVERT>;
+			realtek,patch-rtk-serdes;
 		};
 	};
 };
