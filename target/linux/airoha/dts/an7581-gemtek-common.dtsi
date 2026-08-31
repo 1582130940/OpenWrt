@@ -320,6 +320,7 @@
 			compatible = "ethernet-phy-ieee802.3-c45";
 			reg = <5>;
 			reset-gpios = <&en7581_pinctrl 46 GPIO_ACTIVE_LOW>;
+			reset-before-id-read;
 			reset-assert-us = <200000>;
 			reset-deassert-us = <200000>;
 			// interrupt-parent = <&en7581_pinctrl>;
@@ -332,6 +333,7 @@
 			compatible = "ethernet-phy-ieee802.3-c45";
 			reg = <8>;
 			reset-gpios = <&en7581_pinctrl 31 GPIO_ACTIVE_LOW>;
+			reset-before-id-read;
 			reset-assert-us = <200000>;
 			reset-deassert-us = <200000>;
 			// interrupt-parent = <&en7581_pinctrl>;
