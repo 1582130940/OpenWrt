@@ -63,11 +63,11 @@ boot()
 		fan_write "$hwmon" pwm1 54 || return 1
 
 		# Match trigger points from vendor firmware
-		fan_write "$hwmon" pwm1_auto_point1_temp 40000 || return 1
-		fan_write "$hwmon" pwm1_auto_point2_temp 50000 || return 1
-		fan_write "$hwmon" pwm1_auto_point3_temp 60000 || return 1
-		fan_write "$hwmon" pwm1_auto_point4_temp 70000 || return 1
-		fan_write "$hwmon" pwm1_auto_point5_temp 80000 || return 1
+		fan_write "$hwmon" pwm1_auto_point1_temp 35000 || return 1
+		fan_write "$hwmon" pwm1_auto_point2_temp 45000 || return 1
+		fan_write "$hwmon" pwm1_auto_point3_temp 55000 || return 1
+		fan_write "$hwmon" pwm1_auto_point4_temp 65000 || return 1
+		fan_write "$hwmon" pwm1_auto_point5_temp 75000 || return 1
 
 		# Match fan speed from vendor firmware
 		fan_write "$hwmon" pwm1_auto_point1_pwm 54  || return 1
