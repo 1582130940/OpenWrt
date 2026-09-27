@@ -1,0 +1,33 @@
+From: fanboy <fanboy@openwrt.org>
+Date: Sat, 26 Sep 2026 15:16:11 -1000
+Subject: [PATCH] net: loopback: raise the GSO skb size limit
+
+netif_set_tso_max_size() only lowers the per-device ceiling, so passing
+GSO_MAX_SIZE leaves gso_max_size and gso_ipv4_max_size at the 64 KiB
+GSO_LEGACY_MAX_SIZE default. Any skb at or above that loses
+NETIF_F_GSO_MASK in gso_features_check() and is segmented in software.
+
+That ceiling exists for hardware NICs, which have descriptor and DMA
+limits; loopback has neither. Raising it lifts bulk loopback throughput
+by roughly 15% ("iperf3 -c 127.0.0.1 -w 4M -l 32K"), with skbs
+reaching GSO_MAX_SIZE instead of being split at 64 KiB. A default
+iperf3 run writes 128 KiB at a time and is unaffected by this alone.
+
+Because gso_features_check() reads the same gso_ipv4_max_size, this
+removes the need to exempt loopback in the core; no other netdev and no
+safety net is affected.
+
+Signed-off-by: fanboy <fanboy@openwrt.org>
+---
+--- a/drivers/net/loopback.c
++++ b/drivers/net/loopback.c
+@@ -198,6 +198,9 @@
+ 	dev->priv_destructor	= dev_destructor;
+ 
+ 	netif_set_tso_max_size(dev, GSO_MAX_SIZE);
++
++	WRITE_ONCE(dev->gso_max_size, GSO_MAX_SIZE);
++	WRITE_ONCE(dev->gso_ipv4_max_size, GSO_MAX_SIZE);
+ }
+ 
+ /* The loopback device is special. There is only one instance
