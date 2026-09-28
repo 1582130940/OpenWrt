@@ -216,6 +216,7 @@
 		      "perstout", "sec-perstout";
 
 	num-lanes = <2>;
+	max-link-speed = <3>;
 
 	airoha,scu = <&scuclk>;
 
@@ -267,6 +268,7 @@
 
 &pcie2 {
 	status = "okay";
+	max-link-speed = <2>;
 
 	/* PCIe2 may be probed before PCIe0 has released PERST. */
 	airoha,wait-for-pcie0-perst;
