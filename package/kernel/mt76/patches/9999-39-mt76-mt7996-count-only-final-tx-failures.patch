@@ -1,0 +1,29 @@
+From: ACK72 <acikom72@gmail.com>
+Subject: [PATCH] wifi: mt76: mt7996: count only final TX failures
+
+The TX-free header carries each frame's transmission count and final
+status. tx_failed added every retry to the final failure, so it equalled
+tx_retries whenever no frame was lost and overstated real losses
+otherwise. nl80211 defines TX_FAILED as failed packets, mac80211 reports
+frames that failed after all retries, and mt7921 already counts only the
+final status. Count the final status only; retries stay in tx_retries.
+
+Signed-off-by: ACK72 <acikom72@gmail.com>
+---
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1640,12 +1640,12 @@
+ 			if (!msta)
+ 				continue;
+ 
+ 			count = FIELD_GET(MT_TXFREE_INFO_COUNT, info);
+ 			tx_retries = count ? count - 1 : 0;
+-			tx_failed = tx_retries +
+-				!!FIELD_GET(MT_TXFREE_INFO_STAT, info);
++			/* mac80211 counts failed packets, not failed attempts */
++			tx_failed = !!FIELD_GET(MT_TXFREE_INFO_STAT, info);
+ 
+ 			atomic_add(tx_retries, &msta->tx_retries);
+ 			atomic_add(tx_failed, &msta->tx_failed);
+ 			continue;
+ 		}
