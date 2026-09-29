@@ -1,0 +1,324 @@
+From: Tao Gong <gongtao0607@gmail.com>
+Date: Mon, 28 Sep 2026 16:22:20 -1000
+Subject: [PATCH] netfilter: nft_flow_offload: do not offload bridged connections crossing twice
+
+A connection routed by a router reached through the bridge crosses the bridge
+twice with the same 5-tuple: once from the source to the router, and once
+from the router to the destination. Bridge conntrack merges both crossings
+into a single connection. Flow offload can only program one crossing's L2
+rewrite into hardware flow tables (like Airoha PPE), keyed solely by 5-tuple.
+As a result, packets of the other crossing match the same entry and receive
+this crossing's L2 rewrite. Routed packets are sent back to the router until
+their TTL expires, or the router is bypassed.
+
+The second crossing always enters on another port than the first one, as it
+enters where the first crossing left. Record the first ingress port of each
+direction in a conntrack extension while the connection is not offloaded,
+and mark the connection when a direction shows up on a second port. Such
+connections are never offloaded. TCP is only offloaded once established, so
+both crossings of the handshake have been recorded by then. UDP is offloaded
+once a reply was seen, so the first packet made all its crossings.
+
+If a connection was offloaded before its second crossing was seen, the
+flowtable GC tears the flow down.
+
+Connections without a record (first seen after confirmation, e.g. picked up
+mid-stream) are not offloaded either.
+
+Apply the same accounting when a routed connection entered through a bridge
+port of an inet flowtable.
+
+Signed-off-by: Tao Gong <gongtao0607@gmail.com>
+---
+--- /dev/null
++++ b/include/net/netfilter/nf_conntrack_brxing.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _NF_CONNTRACK_BRXING_H
++#define _NF_CONNTRACK_BRXING_H
++
++#include <linux/netfilter/nf_conntrack_tuple_common.h>
++#include <net/netfilter/nf_conntrack_extend.h>
++
++/* Bridge crossings of a connection, recorded before it is offloaded.
++ *
++ * A connection routed by a router reached through the bridge crosses the
++ * bridge twice with the same 5-tuple (A -> router, router -> B), and bridge
++ * conntrack merges both crossings into one ct. A flow can only describe one
++ * crossing, and PPE-style hardware keys entries by 5-tuple only, so the other
++ * crossing would get this crossing's L2 rewrite (loop or router bypass).
++ *
++ * The second crossing always enters on another port than the first one: it
++ * enters where the first crossing left. Record the first ingress port per
++ * direction; a different ingress port in the same direction marks the
++ * connection as crossing more than once. Such connections are not offloaded.
++ */
++struct nf_conn_brxing {
++	int	iif[IP_CT_DIR_MAX];
++	bool	multi;
++};
++
++static inline struct nf_conn_brxing *nf_conn_brxing_find(const struct nf_conn *ct)
++{
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	return nf_ct_ext_find(ct, NF_CT_EXT_BRXING);
++#else
++	return NULL;
++#endif
++}
++
++#endif /* _NF_CONNTRACK_BRXING_H */
+--- a/include/net/netfilter/nf_conntrack_extend.h
++++ b/include/net/netfilter/nf_conntrack_extend.h
+@@ -31,6 +31,9 @@
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 	NF_CT_EXT_ACT_CT,
+ #endif
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	NF_CT_EXT_BRXING,
++#endif
+ 	NF_CT_EXT_NUM,
+ };
+ 
+--- a/net/netfilter/nf_conntrack_extend.c
++++ b/net/netfilter/nf_conntrack_extend.c
+@@ -23,11 +23,15 @@
+ #include <net/netfilter/nf_conntrack_labels.h>
+ #include <net/netfilter/nf_conntrack_synproxy.h>
+ #include <net/netfilter/nf_conntrack_act_ct.h>
++#include <net/netfilter/nf_conntrack_brxing.h>
+ #include <net/netfilter/nf_nat.h>
+ 
+ #define NF_CT_EXT_PREALLOC	128u /* conntrack events are on by default */
+ 
+ static const u8 nf_ct_ext_type_len[NF_CT_EXT_NUM] = {
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++	[NF_CT_EXT_BRXING] = sizeof(struct nf_conn_brxing),
++#endif
+ 	[NF_CT_EXT_HELPER] = sizeof(struct nf_conn_help),
+ #if IS_ENABLED(CONFIG_NF_NAT)
+ 	[NF_CT_EXT_NAT] = sizeof(struct nf_conn_nat),
+@@ -60,7 +64,7 @@
+ static __always_inline unsigned int total_extension_size(void)
+ {
+ 	/* remember to add new extensions below */
+-	BUILD_BUG_ON(NF_CT_EXT_NUM > 10);
++	BUILD_BUG_ON(NF_CT_EXT_NUM > 11);
+ 
+ 	return sizeof(struct nf_ct_ext) +
+ 	       NF_CT_EXT_TYPE_SIZE(struct nf_conn_help)
+@@ -87,6 +91,9 @@
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_act_ct_ext)
+ #endif
++#if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
++		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_brxing)
++#endif
+ 	;
+ }
+ 
+--- a/net/netfilter/nf_flow_table_inet.c
++++ b/net/netfilter/nf_flow_table_inet.c
+@@ -7,6 +7,7 @@
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <linux/if_vlan.h>
++#include <net/netfilter/nf_conntrack_brxing.h>
+ 
+ static unsigned int
+ nf_flow_offload_inet_hook(void *priv, struct sk_buff *skb,
+@@ -65,11 +66,22 @@
+ 	return err;
+ }
+ 
++/* Tear down a flow once its connection turned out to cross the bridge
++ * more than once, see struct nf_conn_brxing.
++ */
++static bool nf_flow_bridge_gc(const struct flow_offload *flow)
++{
++	const struct nf_conn_brxing *rec = nf_conn_brxing_find(flow->ct);
++
++	return rec && READ_ONCE(rec->multi);
++}
++
+ static struct nf_flowtable_type flowtable_bridge = {
+ 	.family		= NFPROTO_BRIDGE,
+ 	.init		= nf_flow_table_init,
+ 	.setup		= nf_flow_table_offload_setup,
+ 	.action		= nf_flow_rule_bridge,
++	.gc		= nf_flow_bridge_gc,
+ 	.free		= nf_flow_table_free,
+ 	.hook		= nf_flow_offload_inet_hook,
+ 	.owner		= THIS_MODULE,
+@@ -80,6 +92,7 @@
+ 	.init		= nf_flow_table_init,
+ 	.setup		= nf_flow_table_offload_setup,
+ 	.action		= nf_flow_rule_route_inet,
++	.gc		= nf_flow_bridge_gc,
+ 	.free		= nf_flow_table_free,
+ 	.hook		= nf_flow_offload_inet_hook,
+ 	.owner		= THIS_MODULE,
+@@ -90,6 +103,7 @@
+ 	.init		= nf_flow_table_init,
+ 	.setup		= nf_flow_table_offload_setup,
+ 	.action		= nf_flow_rule_route_ipv4,
++	.gc		= nf_flow_bridge_gc,
+ 	.free		= nf_flow_table_free,
+ 	.hook		= nf_flow_offload_ip_hook,
+ 	.owner		= THIS_MODULE,
+@@ -100,6 +114,7 @@
+ 	.init		= nf_flow_table_init,
+ 	.setup		= nf_flow_table_offload_setup,
+ 	.action		= nf_flow_rule_route_ipv6,
++	.gc		= nf_flow_bridge_gc,
+ 	.free		= nf_flow_table_free,
+ 	.hook		= nf_flow_offload_ipv6_hook,
+ 	.owner		= THIS_MODULE,
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -7,6 +7,8 @@
+ #include <linux/workqueue.h>
+ #include <linux/spinlock.h>
+ #include <linux/if_vlan.h>
++#include <linux/netdevice.h>
++#include <linux/netfilter_bridge.h>
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/ip.h>
+@@ -16,6 +18,7 @@
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
+ #include <net/netfilter/nf_flow_table.h>
++#include <net/netfilter/nf_conntrack_brxing.h>
+ 
+ struct nft_flow_offload {
+ 	struct nft_flowtable	*flowtable;
+@@ -64,6 +67,99 @@
+ 	return skb->priority;
+ }
+ 
++static bool nft_flow_offload_bridge_path(const struct nft_pktinfo *pkt,
++					 const struct nf_flowtable *flowtable)
++{
++	if (flowtable->type->family == NFPROTO_BRIDGE)
++		return true;
++
++	return pkt->skb->dev && netif_is_bridge_port(pkt->skb->dev);
++}
++
++static int nft_flow_offload_ingress_ifindex(const struct nft_pktinfo *pkt)
++{
++	int ifindex = 0;
++
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	ifindex = nf_bridge_get_physinif(pkt->skb);
++#endif
++	if (!ifindex && nft_in(pkt))
++		ifindex = nft_in(pkt)->ifindex;
++
++	return ifindex;
++}
++
++/* Record the ingress port of each crossing of a bridged connection, see
++ * struct nf_conn_brxing. Runs for every packet that reaches the bridge
++ * forward chain, i.e. every packet not handled by the fast path.
++ */
++static void nft_flow_offload_bridge_record(const struct nft_pktinfo *pkt,
++					   struct nf_flowtable *flowtable,
++					   struct nf_conn *ct,
++					   enum ip_conntrack_info ctinfo)
++{
++	enum ip_conntrack_dir dir = CTINFO2DIR(ctinfo);
++	u8 proto = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum;
++	struct nf_conn_brxing *rec;
++	int iif, old;
++
++	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
++		return;
++
++	iif = nft_flow_offload_ingress_ifindex(pkt);
++	if (!iif)
++		return;
++
++	rec = nf_conn_brxing_find(ct);
++	if (!rec) {
++		/* Extensions can only be added before confirmation. A
++		 * connection first seen here after that (e.g. picked up
++		 * mid-stream) has no record and is never offloaded.
++		 */
++		if (nf_ct_is_confirmed(ct))
++			return;
++		rec = nf_ct_ext_add(ct, NF_CT_EXT_BRXING, GFP_ATOMIC);
++		if (!rec)
++			return;
++	}
++
++	old = cmpxchg(&rec->iif[dir], 0, iif);
++	if (!old || old == iif || READ_ONCE(rec->multi))
++		return;
++
++	WRITE_ONCE(rec->multi, true);
++
++	/* Offloaded before the other crossing was seen (e.g. UDP with both
++	 * ends sending at once): let the flowtable GC tear it down now, see
++	 * nf_flow_bridge_gc().
++	 */
++	if (test_bit(IPS_OFFLOAD_BIT, &ct->status))
++		mod_delayed_work(system_power_efficient_wq,
++				 &flowtable->gc_work, 0);
++}
++
++/* Offload a bridged connection only if it crossed the bridge once. For UDP,
++ * wait for a reply: by then the first packet has made all its crossings.
++ * For TCP the handshake has, as offload requires an established connection.
++ */
++static bool nft_flow_offload_bridge_ok(const struct nf_conn *ct)
++{
++	const struct nf_conn_brxing *rec = nf_conn_brxing_find(ct);
++	u8 proto = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum;
++
++	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
++		return true;
++
++	if (!rec || READ_ONCE(rec->multi))
++		return false;
++
++	if (proto == IPPROTO_UDP &&
++	    !test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
++		return false;
++
++	return true;
++}
++
+ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 				  struct nft_regs *regs,
+ 				  const struct nft_pktinfo *pkt)
+@@ -77,6 +173,7 @@
+ 	struct flow_offload *flow;
+ 	enum ip_conntrack_dir dir;
+ 	struct nf_conn *ct;
++	bool bridging;
+ 	int ret, thoff;
+ 
+ 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+@@ -86,6 +183,10 @@
+ 	if (!ct)
+ 		goto out;
+ 
++	bridging = nft_flow_offload_bridge_path(pkt, flowtable);
++	if (bridging)
++		nft_flow_offload_bridge_record(pkt, flowtable, ct, ctinfo);
++
+ 	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
+ 	case IPPROTO_TCP:
+ 		thoff = nft_thoff(pkt);
+@@ -126,6 +227,9 @@
+ 	if (!nf_ct_is_confirmed(ct))
+ 		goto out;
+ 
++	if (bridging && !nft_flow_offload_bridge_ok(ct))
++		goto out;
++
+ 	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+ 		goto out;
+ 
