@@ -1,0 +1,123 @@
+From: Tao Gong <gongtao0607@gmail.com>
+Date: Mon, 28 Sep 2026 15:22:49 -1000
+Subject: [PATCH] netfilter: flowtable: push the egress VLAN in the bridge fast path
+
+The software fast path pops the ingress encapsulation (nf_flow_encap_pop())
+and transmits with FLOW_OFFLOAD_XMIT_DIRECT, but nothing puts the egress VLAN
+back. For a bridge flowtable, a flow that enters on a tagged port and leaves
+on a tagged port therefore leaves untagged and lands in the native VLAN.
+TCP connections stall before the hardware entry binds.
+
+The path walk already recorded the egress VLAN: it is the ingress encap of
+the other direction's tuple. Push it as an accelerated tag, unless the tag
+is handled by switch hardware on that port (in_vlan_ingress).
+
+Skip the push when the egress port is itself a VLAN device, i.e. when the
+transmit device differs from the hardware device (out.ifidx !=
+out.hw_ifidx). Such a device adds the tag itself, so pushing it here as
+well leaves the frame double tagged and dropped. TCP still connects,
+because the handshake takes the slow path, and then stalls once the flow
+is offloaded.
+
+Push every egress 802.1Q/802.1ad tag in reverse encapsulation order, and
+skip entries handled by switch hardware.
+
+Signed-off-by: Tao Gong <gongtao0607@gmail.com>
+---
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -8,6 +8,7 @@
+ #include <linux/ipv6.h>
+ #include <linux/netdevice.h>
+ #include <linux/if_ether.h>
++#include <linux/if_vlan.h>
+ #include <net/gso.h>
+ #include <net/ip.h>
+ #include <net/ipv6.h>
+@@ -367,6 +368,68 @@
+ 	return flow_offload_lookup(flow_table, &tuple);
+ }
+ 
++/* The bridge fast path pops the ingress VLANs; put the egress VLANs back.
++ * The other direction's ingress encap is this direction's egress encap.
++ */
++static int nf_flow_bridge_vlan_push(struct nf_flowtable *flow_table,
++				    struct flow_offload *flow,
++				    enum flow_offload_tuple_dir dir,
++				    struct sk_buff *skb)
++{
++	const struct flow_offload_tuple *other = &flow->tuplehash[!dir].tuple;
++	const struct flow_offload_tuple *this = &flow->tuplehash[dir].tuple;
++	int i, len = 0;
++
++	if ((flow_table->type->family != NFPROTO_BRIDGE &&
++	     !this->bridge_path) || !other->encap_num)
++		return 0;
++
++	/* Egress port is a VLAN device, which adds its tag itself */
++	if (this->out.ifidx != this->out.hw_ifidx)
++		return 0;
++
++	if (other->encap_num == 1) {
++		if (other->in_vlan_ingress & BIT(0))
++			return 0;
++		if (other->encap[0].proto == htons(ETH_P_8021Q) ||
++		    other->encap[0].proto == htons(ETH_P_8021AD))
++			__vlan_hwaccel_put_tag(skb, other->encap[0].proto,
++					       other->encap[0].id);
++		return 0;
++	}
++
++	for (i = 0; i < other->encap_num; i++) {
++		if (other->in_vlan_ingress & BIT(i))
++			continue;
++		if (other->encap[i].proto == htons(ETH_P_8021Q) ||
++		    other->encap[i].proto == htons(ETH_P_8021AD))
++			len += VLAN_HLEN;
++	}
++	if (!len)
++		return 0;
++
++	if (skb_cow_head(skb, len))
++		return -1;
++
++	for (i = other->encap_num - 1; i >= 0; i--) {
++		struct vlan_hdr *vhdr;
++
++		if (other->in_vlan_ingress & BIT(i))
++			continue;
++		if (other->encap[i].proto != htons(ETH_P_8021Q) &&
++		    other->encap[i].proto != htons(ETH_P_8021AD))
++			continue;
++
++		vhdr = (struct vlan_hdr *)skb_push(skb, VLAN_HLEN);
++		vhdr->h_vlan_TCI = htons(other->encap[i].id & VLAN_VID_MASK);
++		vhdr->h_vlan_encapsulated_proto = skb->protocol;
++		skb->protocol = other->encap[i].proto;
++		skb_postpush_rcsum(skb, skb->data, VLAN_HLEN);
++	}
++
++	return 0;
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+@@ -402,6 +465,8 @@
+ 	nf_flow_encap_pop(skb, tuplehash);
+ 	thoff -= ctx->offset;
+ 	skb_set_transport_header(skb, thoff);
++	if (nf_flow_bridge_vlan_push(flow_table, flow, dir, skb) < 0)
++		return -1;
+ 
+ 	iph = ip_hdr(skb);
+ 	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
+@@ -697,6 +762,8 @@
+ 
+ 	nf_flow_encap_pop(skb, tuplehash);
+ 	skb_set_transport_header(skb, sizeof(*ip6h));
++	if (nf_flow_bridge_vlan_push(flow_table, flow, dir, skb) < 0)
++		return -1;
+ 
+ 	ip6h = ipv6_hdr(skb);
+ 	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
