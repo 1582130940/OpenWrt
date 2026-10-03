@@ -1,0 +1,56 @@
+From: dsanke <dsanke1997@gmail.com>
+Date: Sat, 3 Oct 2026 21:25:59 +0800
+Subject: [PATCH] hostapd: cap DFS CAC wait for lab builds
+
+Cap the DFS CAC wait at 10 seconds instead of the regulatory 60 seconds
+so radar channels become usable quickly in development builds.  Apply the
+same cap to the CAC time computed for channel switches that run the CAC
+after the switch, keeping the announced Max Channel Switch Time and
+block_tx timing consistent.  Pairs with the mac80211-side lab CAC/NOP hack
+already carried by this tree.
+
+Signed-off-by: dsanke <dsanke1997@gmail.com>
+---
+--- a/src/ap/dfs.c
++++ b/src/ap/dfs.c
+@@ -823,6 +823,10 @@
+ }
+ 
+ 
++/* Laboratory/development builds cap the DFS CAC wait at 10 s instead of
++ * the regulatory 60 s so radar channels become usable quickly. */
++#define DFS_CAC_LAB_MAX_MS 10000
++
+ static unsigned int dfs_get_cac_time(struct hostapd_iface *iface,
+ 				     int start_chan_idx, int n_chans)
+ {
+@@ -843,6 +847,9 @@
+ 			cac_time_ms = channel->dfs_cac_ms;
+ 	}
+ 
++	if (cac_time_ms > DFS_CAC_LAB_MAX_MS)
++		cac_time_ms = DFS_CAC_LAB_MAX_MS;
++
+ 	return cac_time_ms;
+ }
+ 
+@@ -1597,8 +1604,10 @@ static int dfs_freq_params_cac_ms(struct hostapd_iface *iface,
+ 	if (!usable)
+ 		return 0;
+ 	if (!cac_ms)
+ 		cac_ms = 60000;
++	if (cac_ms > DFS_CAC_LAB_MAX_MS)
++		cac_ms = DFS_CAC_LAB_MAX_MS;
+ 
+ 	return cac_ms;
+ }
+ 
+@@ -1839,6 +1848,8 @@
+ 	}
+ 	/* TODO: How to check CAC time for ETSI weather channels? */
+ 	iface->dfs_cac_ms = csa_cac_ms > 0 ? csa_cac_ms : 60000;
++	if (iface->dfs_cac_ms > DFS_CAC_LAB_MAX_MS)
++		iface->dfs_cac_ms = DFS_CAC_LAB_MAX_MS;
+ 	wpa_msg(hapd->msg_ctx, MSG_INFO, DFS_EVENT_CAC_START
+ 		"freq=%d chan=%d chan_offset=%d width=%d seg0=%d "
+ 		"seg1=%d cac_time=%ds%s",
