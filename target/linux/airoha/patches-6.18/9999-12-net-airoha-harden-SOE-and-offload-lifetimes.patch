@@ -1,0 +1,1547 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sat, 10 Oct 2026 20:37:13 -0700
+Subject: [PATCH] net: airoha: harden SOE and offload lifetimes
+
+Respect skb ownership after SOE local_out(), release rejected non-XFRM
+TCP routes, clear SOE SAs with the valid bit unset, validate the complete
+IPv4 header, and quarantine uncertain SA slots.  Protect SOE private XFRM
+handle readers with RCU.
+
+Serialize delayed SOE metadata, validate incarnations and delayed
+observations, and retain skbs while delayed binding completes.  Scope DSA
+proxy notifications per provider and reject SOE commits without an
+available PPE slot.
+
+Track PPE flow slot ownership across rebinds and quarantine timed-out PPE
+entry storage so an uncertain slot and its coherent FOE source cannot be
+reused by the CPU.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_soe.c
++++ b/drivers/net/ethernet/airoha/airoha_soe.c
+@@ -43,7 +43,6 @@
+ #include "airoha_regs.h"
+ #include "airoha_soe.h"
+ 
+-#define AIROHA_SOE_NUM_SA 32
+ #define AIROHA_SOE_QDMA_HOP_DESC_LEN 32
+ #define AIROHA_SOE_KEY_WORDS 8
+ #define AIROHA_SOE_ADDR_WORDS 4
+@@ -152,6 +151,7 @@ struct airoha_soe_ctx {
+ 			u16 foe_hash;
+ 			u32 foe_reason;
+ 			u8 sa_index;
++			u64 ppe_cookie;
+ 			bool foe_valid;
+ 			u32 mark;
+ 		} rx;
+@@ -160,6 +160,7 @@ struct airoha_soe_ctx {
+ 
+ struct airoha_soe_sa {
+ 	struct airoha_soe *soe;
++	u64 ppe_cookie;
+ 	unsigned int index;
+ 	u32 cmd;
+ 	u32 spi;
+@@ -169,10 +170,12 @@ struct airoha_soe_sa {
+ 	struct list_head rx_queue;
+ 	struct completion idle;
+ 	unsigned int inflight;
++	bool abandoned;
+ 	bool dead;
+ };
+ 
+ struct airoha_soe_xfrm_state {
++	struct rcu_head rcu;
+ 	struct airoha_gdm_dev *dev;
+ 	struct net_device *netdev;
+ 	struct airoha_soe *soe;
+@@ -202,8 +205,15 @@ struct airoha_soe_rx_info {
+ 	__be32 spi;
+ };
+ 
++struct airoha_soe_dsa_proxy {
++	struct list_head list;
++	struct net_device *dev;
++	struct net_device *conduit;
++};
++
+ struct airoha_soe {
+ 	struct device *dev;
++	struct airoha_eth *eth;
+ 	void __iomem *base;
+ 
+ 	/* Serialize SA table programming and software slot ownership. */
+@@ -217,6 +227,10 @@ struct airoha_soe {
+ 	struct completion released;
+ 	bool dead;
+ 	bool notifier_registered;
++
++	/* Netdevice notifications and proxy ownership are serialized by RTNL. */
++	struct notifier_block netdev_notifier;
++	struct list_head dsa_proxies;
+ };
+ 
+ static const struct xfrmdev_ops airoha_soe_xfrmdev_ops;
+@@ -317,7 +331,7 @@ static int airoha_soe_program_sa_locked(
+ {
+ 	void __iomem *base = soe->base;
+ 
+-	writel(cfg->cmd | AIROHA_SOE_SA_CMD_VLD, base + AIROHA_SOE_SA_CMD);
++	writel(cfg->cmd, base + AIROHA_SOE_SA_CMD);
+ 	writel(lower_32_bits(cfg->soft_byte_limit),
+ 	       base + AIROHA_SOE_BCNT_THSHD_32_SOFT);
+ 	writel(upper_32_bits(cfg->soft_byte_limit),
+@@ -564,7 +578,7 @@ static int airoha_soe_build_sa(struct xf
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	cfg->cmd = AIROHA_SOE_SA_CMD_SN_ERR_DROP |
++	cfg->cmd = AIROHA_SOE_SA_CMD_VLD | AIROHA_SOE_SA_CMD_SN_ERR_DROP |
+ 		   AIROHA_SOE_SA_CMD_PAD_ERR_DROP |
+ 		   AIROHA_SOE_SA_CMD_ICV_ERR_DROP;
+ 	if (x->xso.dir == XFRM_DEV_OFFLOAD_OUT) {
+@@ -637,6 +651,8 @@ static int airoha_soe_alloc_sa(struct ai
+ 
+ 	err = airoha_soe_program_sa_locked(soe, i, &cfg);
+ 	if (err) {
++		/* A timed-out commit may still reach hardware; do not reuse its index. */
++		soe->sa_map |= BIT(i);
+ 		mutex_unlock(&soe->sa_lock);
+ 		kfree(new_sa);
+ 		return err;
+@@ -650,6 +666,7 @@ static int airoha_soe_alloc_sa(struct ai
+ 	INIT_LIST_HEAD(&new_sa->tx_queue);
+ 	INIT_LIST_HEAD(&new_sa->rx_queue);
+ 	init_completion(&new_sa->idle);
++	new_sa->ppe_cookie = airoha_ppe_soe_register_sa(soe->eth->ppe, i);
+ 	rcu_assign_pointer(soe->sa[i], new_sa);
+ 	soe->sa_map |= BIT(i);
+ 	mutex_unlock(&soe->sa_lock);
+@@ -715,6 +732,8 @@ static void airoha_soe_abort_sa(struct a
+ 
+ 	spin_lock_bh(&sa->lock);
+ 	sa->dead = true;
++	if (sa->inflight)
++		sa->abandoned = true;
+ 	airoha_soe_forget_rx_ctx_list(sa);
+ 	list_splice_init(&sa->tx_queue, &tx_queue);
+ 	list_splice_init(&sa->rx_queue, &rx_queue);
+@@ -731,13 +750,17 @@ static void airoha_soe_free_sa(struct ai
+ 	LIST_HEAD(rx_queue);
+ 	LIST_HEAD(tx_queue);
+ 	struct airoha_soe *soe;
++	bool drained, release_slot = false;
++	int err;
+ 
+ 	if (!sa)
+ 		return;
+ 
+ 	soe = sa->soe;
+ 	airoha_soe_mark_sa_dead(sa);
+-	if (!wait_for_completion_timeout(&sa->idle, AIROHA_SOE_SA_FREE_TIMEOUT))
++	drained = wait_for_completion_timeout(&sa->idle,
++					      AIROHA_SOE_SA_FREE_TIMEOUT);
++	if (!drained)
+ 		dev_warn(soe->dev,
+ 			 "timed out waiting for SOE SA%u in-flight packets\n",
+ 			 sa->index);
+@@ -745,13 +768,23 @@ static void airoha_soe_free_sa(struct ai
+ 	mutex_lock(&soe->sa_lock);
+ 	if (sa->index < AIROHA_SOE_NUM_SA &&
+ 	    rcu_access_pointer(soe->sa[sa->index]) == sa) {
+-		airoha_soe_clear_sa_locked(soe, sa->index);
++		err = airoha_soe_clear_sa_locked(soe, sa->index);
+ 		RCU_INIT_POINTER(soe->sa[sa->index], NULL);
+-		soe->sa_map &= ~BIT(sa->index);
++		release_slot = drained && !READ_ONCE(sa->abandoned) && !err;
++		if (!release_slot)
++			dev_warn(soe->dev, "quarantining SOE SA%u until reset\n",
++				 sa->index);
+ 	}
+ 	mutex_unlock(&soe->sa_lock);
+ 	synchronize_rcu();
+ 
++	/* Keep the index reserved until old completion readers have left. */
++	if (release_slot) {
++		mutex_lock(&soe->sa_lock);
++		soe->sa_map &= ~BIT(sa->index);
++		mutex_unlock(&soe->sa_lock);
++	}
++
+ 	spin_lock_bh(&sa->lock);
+ 	airoha_soe_forget_rx_ctx_list(sa);
+ 	list_splice_init(&sa->tx_queue, &tx_queue);
+@@ -798,7 +831,11 @@ static int airoha_soe_prepare_ip_headers
+ 
+ 	switch (skb->data[0] & 0xf0) {
+ 	case 0x40:
+-		hdr_len = sizeof(struct iphdr);
++		if (!pskb_may_pull(skb, sizeof(struct iphdr)))
++			return -EINVAL;
++		hdr_len = (skb->data[0] & 0x0f) * 4;
++		if (hdr_len < sizeof(struct iphdr))
++			return -EINVAL;
+ 		skb->protocol = htons(ETH_P_IP);
+ 		break;
+ 	case 0x60:
+@@ -1094,6 +1131,7 @@ bool airoha_soe_rx_plain_skb(struct airo
+ 	if (!x)
+ 		return false;
+ 
++	rcu_read_lock();
+ 	if (x->xso.dir != XFRM_DEV_OFFLOAD_IN)
+ 		goto put_state;
+ 	if (x->xso.type != XFRM_DEV_OFFLOAD_PACKET)
+@@ -1116,8 +1154,8 @@ bool airoha_soe_rx_plain_skb(struct airo
+ 	 * GDM device for submission, but require the resolved SA to belong to
+ 	 * the same Ethernet/SOE instance.
+ 	 */
+-	if (!state || !state->dev || state->dev->eth != dev->eth ||
+-	    !state->sa)
++	if (!state || !state->sa || !state->dev ||
++	    state->dev->eth != dev->eth)
+ 		goto put_state;
+ 
+ 	ctx = kzalloc(sizeof(*ctx), GFP_ATOMIC);
+@@ -1135,6 +1173,7 @@ bool airoha_soe_rx_plain_skb(struct airo
+ 	ctx->rx.foe_hash = foe_hash;
+ 	ctx->rx.foe_reason = foe_reason;
+ 	ctx->rx.sa_index = state->sa->index;
++	ctx->rx.ppe_cookie = state->sa->ppe_cookie;
+ 	ctx->rx.foe_valid = foe_valid;
+ 	ctx->rx.mark = skb->mark;
+ 
+@@ -1144,12 +1183,15 @@ bool airoha_soe_rx_plain_skb(struct airo
+ 		goto drop_state;
+ 	}
+ 
++	rcu_read_unlock();
+ 	return true;
+ 
+ drop_state:
++	rcu_read_unlock();
+ 	kfree_skb(skb);
+ 	return true;
+ put_state:
++	rcu_read_unlock();
+ 	xfrm_state_put(x);
+ 	return false;
+ }
+@@ -1187,18 +1229,13 @@ static bool airoha_soe_complete_out(stru
+ 	net = dev_net(dst->dev);
+ 	nf_reset_ct(skb);
+ 	err = skb_dst(skb)->ops->local_out(net, NULL, skb);
+-	if (unlikely(err != 1))
+-		goto drop_skb;
+ 	kfree(ctx);
+-	dst_output(net, NULL, skb);
++	/* A non-1 return means local_out already consumed or queued the skb. */
++	if (likely(err == 1))
++		dst_output(net, NULL, skb);
+ 
+ 	return true;
+ 
+-drop_skb:
+-	kfree(ctx);
+-	kfree_skb(skb);
+-	return true;
+-
+ drop:
+ 	dst_release(dst);
+ 	kfree(ctx);
+@@ -1279,7 +1316,8 @@ static bool airoha_soe_complete_in(struc
+ 	if (ctx->rx.foe_valid)
+ 		airoha_ppe_soe_mark_skb(&gdm_dev->eth->ppe->dev,
+ 					skb, ctx->rx.foe_hash, ctx->rx.sa_index,
+-					AIROHA_SOE_HOP_INFO_DECRYPT);
++					AIROHA_SOE_HOP_INFO_DECRYPT,
++					ctx->rx.ppe_cookie);
+ 
+ 	ctx->rx.x = NULL;
+ 	airoha_soe_free_ctx(ctx);
+@@ -1353,34 +1391,36 @@ bool airoha_soe_has_pending_rx(struct ai
+ 
+ int airoha_soe_xfrm_ppe_info(const struct dst_entry *dst,
+ 			     struct net_device *lower_dev, u8 *sa_index,
+-			     u8 *hop)
++			     u8 *hop, u64 *cookie)
+ {
+ 	struct airoha_soe_xfrm_state *state;
+ 	struct net_device *state_dev;
+ 	struct xfrm_state *x;
+ 	unsigned long handle;
++	int err = -ENODEV;
+ 
+-	if (!dst || !sa_index || !hop)
++	if (!dst || !sa_index || !hop || !cookie)
+ 		return -EINVAL;
+ 
+ 	x = dst_xfrm(dst);
+ 	if (!x || x->xso.type != XFRM_DEV_OFFLOAD_PACKET)
+ 		return -EOPNOTSUPP;
+ 
++	rcu_read_lock();
+ 	if (!lower_dev)
+-		lower_dev = x->xso.dev;
++		lower_dev = READ_ONCE(x->xso.dev);
+ 
+ 	handle = xfrm_dev_state_lower_handle(x, lower_dev);
+ 	state = (struct airoha_soe_xfrm_state *)handle;
+ 	if (!state || !state->sa)
+-		return -ENODEV;
++		goto out;
+ 
+ 	if (!state->dev || !state->dev->eth)
+-		return -ENODEV;
++		goto out;
+ 
+ 	state_dev = netdev_from_priv(state->dev);
+ 	if (!(state_dev->features & NETIF_F_HW_ESP))
+-		return -ENODEV;
++		goto out;
+ 
+ 	if (state_dev != lower_dev) {
+ 		struct airoha_gdm_dev *lower_gdm;
+@@ -1393,11 +1433,11 @@ int airoha_soe_xfrm_ppe_info(const struc
+ 		if (!lower_dev || !netif_is_lag_port(lower_dev) ||
+ 		    lower_dev->netdev_ops != state_dev->netdev_ops ||
+ 		    !(lower_dev->features & NETIF_F_HW_ESP))
+-			return -ENODEV;
++			goto out;
+ 
+ 		lower_gdm = netdev_priv(lower_dev);
+ 		if (!airoha_is_valid_gdm_dev(state->dev->eth, lower_gdm))
+-			return -ENODEV;
++			goto out;
+ 	}
+ 
+ 	switch (x->xso.dir) {
+@@ -1408,12 +1448,19 @@ int airoha_soe_xfrm_ppe_info(const struc
+ 		*hop = AIROHA_SOE_HOP_INFO_DECRYPT;
+ 		break;
+ 	default:
+-		return -EOPNOTSUPP;
++		err = -EOPNOTSUPP;
++		goto out;
+ 	}
+ 
++	if (READ_ONCE(state->sa->dead) || !state->sa->ppe_cookie)
++		goto out;
+ 	*sa_index = state->sa->index;
++	*cookie = state->sa->ppe_cookie;
++	err = 0;
++out:
++	rcu_read_unlock();
+ 
+-	return 0;
++	return err;
+ }
+ 
+ static int airoha_soe_xfrm_state_add(struct net_device *dev,
+@@ -1458,7 +1505,8 @@ static int airoha_soe_xfrm_state_add(str
+ 	atomic_inc(&gdm_dev->soe_xfrm_state_count);
+ 	state->counted = true;
+ out:
+-	x->xso.offload_handle = (unsigned long)state;
++	/* Publish initialization to acquire handle lookups in the datapath. */
++	smp_store_release(&x->xso.offload_handle, (unsigned long)state);
+ 	return 0;
+ 
+ err_free:
+@@ -1475,7 +1523,8 @@ static void airoha_soe_xfrm_state_delete
+ 
+ 	state = (struct airoha_soe_xfrm_state *)x->xso.offload_handle;
+ 	if (state && state->sa) {
+-		airoha_ppe_soe_flush_sa(state->dev->eth->ppe, state->sa->index);
++		airoha_ppe_soe_flush_sa(state->dev->eth->ppe, state->sa->index,
++					state->sa->ppe_cookie);
+ 		airoha_soe_abort_sa(state->sa);
+ 	}
+ }
+@@ -1491,32 +1540,45 @@ static void airoha_soe_xfrm_state_free(s
+ 
+ 	if (state->sa) {
+ 		airoha_ppe_soe_flush_sa(state->dev->eth->ppe,
+-					state->sa->index);
++					state->sa->index, state->sa->ppe_cookie);
+ 		airoha_soe_free_sa(state->sa);
+ 	}
+ 	if (state->counted)
+ 		atomic_dec(&state->dev->soe_xfrm_state_count);
+ 	dev_put(state->netdev);
+ 	airoha_soe_put_ref(state->soe);
+-	kfree(state);
++	/* Live SA readers have left at free_sa's grace period. Acquire templates
++	 * have no SA and can be freed in atomic context, but their private object
++	 * can still be observed by a reader testing state->sa under RCU.
++	 */
++	kfree_rcu(state, rcu);
+ }
+ 
+ static bool airoha_soe_xfrm_offload_ok(struct sk_buff *skb,
+ 				       struct xfrm_state *x)
+ {
+ 	struct airoha_soe_xfrm_state *state;
+-	struct net_device *dev = x->xso.dev;
++	struct net_device *dev;
++	unsigned long handle;
++	bool ok = false;
+ 
++	rcu_read_lock();
++	dev = READ_ONCE(x->xso.dev);
+ 	if (!dev || !(dev->features & NETIF_F_HW_ESP))
+-		return false;
++		goto out;
+ 
+ 	if (x->xso.type != XFRM_DEV_OFFLOAD_PACKET ||
+ 	    x->xso.dir != XFRM_DEV_OFFLOAD_OUT)
+-		return false;
++		goto out;
+ 
+-	state = (struct airoha_soe_xfrm_state *)x->xso.offload_handle;
++	/* Pair with state_add's release publication. */
++	handle = smp_load_acquire(&x->xso.offload_handle);
++	state = (struct airoha_soe_xfrm_state *)handle;
++	ok = state && state->sa;
++out:
++	rcu_read_unlock();
+ 
+-	return state && state->sa;
++	return ok;
+ }
+ 
+ static int airoha_soe_xfrm_packet_xmit_gso(struct sk_buff *skb,
+@@ -1553,11 +1615,13 @@ static int airoha_soe_xfrm_packet_xmit(s
+ 				       struct xfrm_state *x)
+ {
+ 	struct airoha_soe_xfrm_state *state;
+-	struct net_device *lower_dev = x->xso.dev;
++	struct net_device *lower_dev;
+ 	struct net_device *state_dev;
+ 	unsigned long handle;
+ 	int err = -EHOSTUNREACH;
+ 
++	rcu_read_lock();
++	lower_dev = READ_ONCE(x->xso.dev);
+ 	if (!lower_dev || lower_dev->xfrmdev_ops != &airoha_soe_xfrmdev_ops)
+ 		lower_dev = skb->dev;
+ 
+@@ -1571,16 +1635,21 @@ static int airoha_soe_xfrm_packet_xmit(s
+ 	    !(state_dev->features & NETIF_F_HW_ESP))
+ 		goto drop;
+ 
+-	if (skb_is_gso(skb))
+-		return airoha_soe_xfrm_packet_xmit_gso(skb, x, state);
++	if (skb_is_gso(skb)) {
++		err = airoha_soe_xfrm_packet_xmit_gso(skb, x, state);
++		goto out;
++	}
+ 
+ 	err = airoha_soe_xmit(state->sa, state->dev, skb, x);
+ 	if (err)
+ 		goto drop;
+ 
+-	return 0;
++out:
++	rcu_read_unlock();
++	return err;
+ 
+ drop:
++	rcu_read_unlock();
+ 	XFRM_INC_STATS(xs_net(x), LINUX_MIB_XFRMOUTERROR);
+ 	kfree_skb(skb);
+ 	return err;
+@@ -1714,16 +1783,43 @@ static const struct xfrmdev_ops airoha_s
+ 	.flags = XFRMDEV_OPS_F_LOWER_HANDLE,
+ };
+ 
+-static void airoha_soe_dsa_proxy_enable(struct net_device *dev)
++static struct airoha_soe_dsa_proxy *
++airoha_soe_dsa_proxy_find(struct airoha_soe *soe, struct net_device *dev)
+ {
+-	struct net_device *conduit;
++	struct airoha_soe_dsa_proxy *proxy;
+ 
+-	conduit = airoha_soe_dsa_conduit_get(dev);
+-	if (!conduit)
++	list_for_each_entry(proxy, &soe->dsa_proxies, list)
++		if (proxy->dev == dev)
++			return proxy;
++
++	return NULL;
++}
++
++static void airoha_soe_dsa_proxy_enable(struct airoha_soe *soe,
++					struct net_device *dev,
++					struct net_device *conduit)
++{
++	struct airoha_soe_dsa_proxy *proxy;
++	struct airoha_gdm_dev *gdm_dev;
++
++	if (READ_ONCE(soe->dead) || !dsa_user_dev_check(dev) ||
++	    conduit->xfrmdev_ops != &airoha_soe_xfrmdev_ops)
+ 		return;
+ 
+-	if (dev->xfrmdev_ops && dev->xfrmdev_ops != &airoha_soe_dsa_xfrmdev_ops)
+-		goto out;
++	gdm_dev = netdev_priv(conduit);
++	if (gdm_dev->eth != soe->eth ||
++	    airoha_soe_dsa_proxy_find(soe, dev) || dev->xfrmdev_ops)
++		return;
++
++	proxy = kzalloc(sizeof(*proxy), GFP_KERNEL);
++	if (!proxy)
++		return;
++
++	dev_hold(dev);
++	dev_hold(conduit);
++	proxy->dev = dev;
++	proxy->conduit = conduit;
++	list_add_tail(&proxy->list, &soe->dsa_proxies);
+ 
+ 	/* Mirror ESP capability onto DSA users while programming SAs on the conduit. */
+ 	dev->xfrmdev_ops = &airoha_soe_dsa_xfrmdev_ops;
+@@ -1734,53 +1830,96 @@ static void airoha_soe_dsa_proxy_enable(
+ 	conduit->wanted_features |= NETIF_F_HW_ESP;
+ 	netdev_update_features(conduit);
+ 	netdev_update_features(dev);
+-out:
+-	dev_put(conduit);
+ }
+ 
+-static void airoha_soe_dsa_proxy_clear(struct net_device *dev)
++static void airoha_soe_dsa_proxy_flush(struct airoha_soe_dsa_proxy *proxy)
+ {
+-	if (dev->xfrmdev_ops != &airoha_soe_dsa_xfrmdev_ops)
+-		return;
++	/* A feature change only validates the XFRM API; it does not flush SAs.
++	 * XFRM stores the DSA user's device in xso.dev/xdo.dev. The private
++	 * state object still records the conduit for SOE programming, but that
++	 * must not make withdrawal flush unrelated conduit-owned states.
++	 */
++	xfrm_dev_state_flush(dev_net(proxy->dev), proxy->dev, true);
++	xfrm_dev_policy_flush(dev_net(proxy->dev), proxy->dev, true);
++}
++
++static void airoha_soe_dsa_proxy_clear(struct airoha_soe_dsa_proxy *proxy)
++{
++	struct net_device *dev = proxy->dev;
++
++	list_del(&proxy->list);
++	airoha_soe_dsa_proxy_flush(proxy);
+ 
+-	xfrm_dev_state_flush(dev_net(dev), dev, true);
+-	xfrm_dev_policy_flush(dev_net(dev), dev, true);
+ 	dev->wanted_features &= ~NETIF_F_HW_ESP;
+ 	dev->hw_features &= ~NETIF_F_HW_ESP;
+ 	dev->hw_enc_features &= ~NETIF_F_HW_ESP;
+ 	netdev_update_features(dev);
+ 	dev->xfrmdev_ops = NULL;
++	dev_put(proxy->conduit);
++	dev_put(dev);
++	kfree(proxy);
+ }
+ 
+-static void airoha_soe_dsa_proxy_scan(bool enable)
++static void airoha_soe_dsa_proxy_register(struct airoha_soe *soe,
++					  struct net_device *dev)
+ {
+-	struct net_device *dev;
++	struct net_device *conduit;
+ 
+-	for_each_netdev(&init_net, dev) {
+-		if (enable)
+-			airoha_soe_dsa_proxy_enable(dev);
+-		else
+-			airoha_soe_dsa_proxy_clear(dev);
+-	}
++	conduit = airoha_soe_dsa_conduit_get(dev);
++	if (!conduit)
++		return;
++
++	airoha_soe_dsa_proxy_enable(soe, dev, conduit);
++	dev_put(conduit);
+ }
+ 
+ static int airoha_soe_netdev_event(struct notifier_block *nb,
+ 				   unsigned long event, void *ptr)
+ {
++	struct airoha_soe *soe = container_of(nb, struct airoha_soe,
++					    netdev_notifier);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	struct airoha_soe_dsa_proxy *proxy, *tmp;
++
+ 	switch (event) {
+ 	case NETDEV_REGISTER:
+-	case NETDEV_CHANGENAME:
+-		airoha_soe_dsa_proxy_scan(true);
++		airoha_soe_dsa_proxy_register(soe, dev);
++		break;
++	case NETDEV_UNREGISTER:
++		list_for_each_entry_safe(proxy, tmp, &soe->dsa_proxies, list) {
++			if (proxy->dev != dev && proxy->conduit != dev)
++				continue;
++			if (dev->moving_ns)
++				airoha_soe_dsa_proxy_flush(proxy);
++			else
++				airoha_soe_dsa_proxy_clear(proxy);
++		}
++		break;
++	case NETDEV_FEAT_CHANGE:
++		proxy = airoha_soe_dsa_proxy_find(soe, dev);
++		if (proxy && !(dev->features & NETIF_F_HW_ESP))
++			airoha_soe_dsa_proxy_flush(proxy);
++		break;
++	case NETDEV_CHANGEUPPER: {
++		struct netdev_notifier_changeupper_info *info = ptr;
++
++		/* DSA updates cpu_dp after linking the new conduit, so use the
++		 * notification's lower device rather than the old cpu_dp here.
++		 */
++		proxy = airoha_soe_dsa_proxy_find(soe, info->upper_dev);
++		if (!info->linking) {
++			if (proxy && proxy->conduit == dev)
++				airoha_soe_dsa_proxy_clear(proxy);
++		} else {
++			airoha_soe_dsa_proxy_enable(soe, info->upper_dev, dev);
++		}
+ 		break;
+ 	}
++	}
+ 
+ 	return NOTIFY_DONE;
+ }
+ 
+-static struct notifier_block airoha_soe_netdev_notifier = {
+-	.notifier_call = airoha_soe_netdev_event,
+-};
+-
+ void airoha_soe_build_netdev(struct net_device *netdev,
+ 			     airoha_soe_xmit_skb_t xmit_skb)
+ {
+@@ -1889,11 +2028,14 @@ int airoha_soe_init(struct airoha_eth *e
+ 	}
+ 
+ 	soe->dev = dev;
++	soe->eth = eth;
+ 	soe->base = base;
+ 	mutex_init(&soe->sa_lock);
+ 	spin_lock_init(&soe->state_lock);
+ 	refcount_set(&soe->refcnt, 1);
+ 	init_completion(&soe->released);
++	INIT_LIST_HEAD(&soe->dsa_proxies);
++	soe->netdev_notifier.notifier_call = airoha_soe_netdev_event;
+ 
+ 	/* Enable the packet engines; reset leaves SOE present but idle. */
+ 	writel(AIROHA_SOE_INT_ALL, base + AIROHA_SOE_INT_STS);
+@@ -1902,17 +2044,13 @@ int airoha_soe_init(struct airoha_eth *e
+ 	writel(AIROHA_SOE_GLB_CFG_ENC_EN | AIROHA_SOE_GLB_CFG_DEC_EN,
+ 	       base + AIROHA_SOE_GLB_CFG);
+ 
+-	err = register_netdevice_notifier(&airoha_soe_netdev_notifier);
++	err = register_netdevice_notifier(&soe->netdev_notifier);
+ 	if (err)
+ 		goto disable_soe;
+ 	soe->notifier_registered = true;
+ 
+ 	eth->soe = soe;
+ 
+-	rtnl_lock();
+-	airoha_soe_dsa_proxy_scan(true);
+-	rtnl_unlock();
+-
+ 	of_node_put(np);
+ 
+ 	return 0;
+@@ -1939,11 +2077,9 @@ void airoha_soe_quiesce(struct airoha_et
+ 	soe->dead = true;
+ 	spin_unlock_irqrestore(&soe->state_lock, flags);
+ 
+-	rtnl_lock();
+-	airoha_soe_dsa_proxy_scan(false);
+-	rtnl_unlock();
++	/* Unregister replays removal events in every network namespace. */
+ 	if (soe->notifier_registered) {
+-		unregister_netdevice_notifier(&airoha_soe_netdev_notifier);
++		unregister_netdevice_notifier(&soe->netdev_notifier);
+ 		soe->notifier_registered = false;
+ 	}
+ }
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -293,7 +293,7 @@ static void nft_flow_offload_eval(const
+ 	if (tcp_not_established &&
+ 	    route.tuple[IP_CT_DIR_ORIGINAL].xmit_type != FLOW_OFFLOAD_XMIT_XFRM &&
+ 	    route.tuple[IP_CT_DIR_REPLY].xmit_type != FLOW_OFFLOAD_XMIT_XFRM)
+-		goto err_flow_route;
++		goto err_flow_alloc;
+ 
+ 	flow = flow_offload_alloc(ct);
+ 	if (!flow)
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -546,7 +546,12 @@ struct airoha_foe_stats64 {
+ 	u64 packets;
+ };
+ 
++#define AIROHA_SOE_NUM_SA 32
++
++/* All fields are protected by ppe_lock in airoha_ppe.c. */
+ struct airoha_ppe_soe_meta {
++	u64 cookie;
++	u64 observation;
+ 	unsigned long expires;
+ 	u32 key_hash;
+ 	u16 foe_hash;
+@@ -612,6 +617,7 @@ struct airoha_flow_table_entry {
+ 
+ 	struct rhash_head node;
+ 	unsigned long cookie;
++	u64 soe_cookie;
+ 
+ 	/* Must be last --ends in a flexible-array member. */
+ 	struct airoha_foe_entry data;
+@@ -731,8 +737,13 @@ struct airoha_ppe {
+ 	struct rhashtable l2_flows;
+ 
+ 	struct hlist_head *foe_flow;
++	/* Software slot ownership, protected by ppe_lock. */
++	struct airoha_flow_table_entry **foe_owner;
++	/* Timed-out NPU commits retain their coherent entry storage. */
++	unsigned long *foe_quarantine;
+ 	u16 *foe_check_time;
+ 	struct airoha_ppe_soe_meta *soe_meta;
++	u64 soe_sa_cookie[AIROHA_SOE_NUM_SA];
+ 
+ 	struct notifier_block netdev_notifier;
+ 	struct notifier_block switchdev_notifier;
+@@ -861,11 +872,12 @@ bool airoha_is_valid_gdm_dev(struct airo
+ int airoha_qdma_xmit_skb(struct airoha_gdm_dev *dev, struct sk_buff *skb,
+ 			 u32 msg0, u32 msg1, u32 msg2);
+ void airoha_ppe_soe_mark_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			     u16 hash, u8 sa_index, u8 hop);
++			     u16 hash, u8 sa_index, u8 hop, u64 cookie);
+ bool airoha_ppe_soe_skb_marked(struct sk_buff *skb);
+ void airoha_ppe_soe_xmit_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			     struct net_device *netdev);
+-void airoha_ppe_soe_flush_sa(struct airoha_ppe *ppe, u8 sa_index);
++u64 airoha_ppe_soe_register_sa(struct airoha_ppe *ppe, u8 sa_index);
++void airoha_ppe_soe_flush_sa(struct airoha_ppe *ppe, u8 sa_index, u64 cookie);
+ 
+ extern struct mutex flow_offload_mutex;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/bitmap.h>
+ #include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+ #include <linux/if_pppox.h>
+@@ -46,11 +47,9 @@ static DEFINE_SPINLOCK(ppe_lock);
+ #define AIROHA_PPE_SOE_CHANNEL 2
+ #define AIROHA_PPE_SOE_META_TIMEOUT_MS 1000
+ #define AIROHA_PPE_SOE_MAGIC_GDM4 0x729a
+-#define AIROHA_PPE_SOE_MARK_MAGIC 0x5e000000
+-#define AIROHA_PPE_SOE_MARK_MAGIC_MASK 0xff000000
+-#define AIROHA_PPE_SOE_MARK_HASH_MASK 0x00ffff00
+ 
+ struct airoha_ppe_soe_tuple_info {
++	u64 cookie;
+ 	unsigned int tunnel_mtu;
+ 	u8 sa_index;
+ 	u8 hop;
+@@ -730,6 +729,7 @@ static int airoha_ppe_foe_entry_set_ipv6
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOE)
+ static int airoha_ppe_soe_fill_inner_ipv4_data(struct sk_buff *skb,
+ 					       struct airoha_flow_data *data,
+ 					       int *type, int *l4proto)
+@@ -789,6 +789,8 @@ static int airoha_ppe_soe_fill_inner_ipv
+ 	return 0;
+ }
+ 
++#endif
++
+ static int airoha_ppe_foe_entry_set_soe_fields(struct airoha_foe_entry *hwe,
+ 					       u8 sa_index, u8 hop,
+ 					       unsigned int tunnel_mtu)
+@@ -839,7 +841,7 @@ airoha_ppe_soe_get_tuple_info(const stru
+ 		return -EOPNOTSUPP;
+ 
+ 	err = airoha_soe_xfrm_ppe_info(tuple->dst_cache, lower_dev,
+-				       &info->sa_index, &info->hop);
++				       &info->sa_index, &info->hop, &info->cookie);
+ 	if (err)
+ 		return err;
+ 
+@@ -852,7 +854,7 @@ airoha_ppe_soe_get_tuple_info(const stru
+ static int
+ airoha_ppe_foe_entry_set_soe_info(struct airoha_foe_entry *hwe,
+ 				  const struct flow_offload_tuple *tuple,
+-				  struct net_device *lower_dev)
++				  struct net_device *lower_dev, u64 *cookie)
+ {
+ 	struct airoha_ppe_soe_tuple_info info;
+ 	int err;
+@@ -866,6 +868,8 @@ airoha_ppe_foe_entry_set_soe_info(struct
+ 	if (err)
+ 		return err;
+ 
++	*cookie = info.cookie;
++
+ 	err = airoha_ppe_foe_entry_set_soe_fields(hwe, info.sa_index,
+ 						  info.hop, info.tunnel_mtu);
+ 	if (err)
+@@ -1047,6 +1051,13 @@ airoha_ppe_foe_get_entry_locked(struct a
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 
++	/* SRAM reads overwrite this coherent snapshot, so readers must also
++	 * leave storage referenced by an unfinished NPU callback untouched.
++	 */
++	if (hash >= airoha_ppe_get_total_num_entries(ppe) ||
++	    test_bit(hash, ppe->foe_quarantine))
++		return NULL;
++
+ 	if (hash < sram_num_entries) {
+ 		u32 *hwe = ppe->foe + hash * sizeof(struct airoha_foe_entry);
+ 		bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
+@@ -1122,17 +1133,53 @@ static int airoha_ppe_foe_commit_sram_en
+ 					REG_PPE_RAM_CTRL(ppe2));
+ }
+ 
++static void
++airoha_ppe_foe_flow_unbind(struct airoha_ppe *ppe,
++			   struct airoha_flow_table_entry *e)
++{
++	lockdep_assert_held(&ppe_lock);
++
++	if (e->hash != 0xffff && ppe->foe_owner[e->hash] == e)
++		ppe->foe_owner[e->hash] = NULL;
++	e->hash = 0xffff;
++}
++
+ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 				       struct airoha_foe_entry *e,
+-				       u32 hash, bool rx_wlan)
++				       u32 hash, bool rx_wlan,
++				       struct airoha_flow_table_entry *owner)
+ {
+ 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+-	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
++	struct airoha_foe_entry *hwe;
+ 	u32 ts = airoha_ppe_get_timestamp(ppe);
+ 	struct airoha_eth *eth = ppe->eth;
+ 	struct airoha_npu *npu;
+ 	int err = 0;
+ 
++	lockdep_assert_held(&ppe_lock);
++
++	if (hash >= airoha_ppe_get_total_num_entries(ppe))
++		return -EINVAL;
++	if (test_bit(hash, ppe->foe_quarantine))
++		return -EBUSY;
++	hwe = ppe->foe + hash * sizeof(*hwe);
++
++	/* Retire a flow's former slot before publishing its replacement. This
++	 * makes a failed source retirement leave the old owner intact and a
++	 * failed destination commit leave no live software owner behind.
++	 */
++	if (owner && owner->hash != 0xffff && owner->hash != hash &&
++	    ppe->foe_owner[owner->hash] == owner) {
++		struct airoha_foe_entry old = owner->data;
++		u32 old_hash = owner->hash;
++
++		old.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++		old.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++				       AIROHA_FOE_STATE_INVALID);
++		if (airoha_ppe_foe_commit_entry(ppe, &old, old_hash, false, NULL))
++			return -EIO;
++	}
++
+ 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
+ 	wmb();
+ 
+@@ -1156,7 +1203,23 @@ static int airoha_ppe_foe_commit_entry(s
+ unlock:
+ 	rcu_read_unlock();
+ 
+-	return err;
++	if (err) {
++		/* Timeout does not cancel the pointer-bearing callback. Keep both
++		 * the DMA source and its uncertain hardware slot out of reuse.
++		 */
++		if (err == -ETIMEDOUT)
++			set_bit(hash, ppe->foe_quarantine);
++		return err;
++	}
++
++	if (ppe->foe_owner[hash])
++		airoha_ppe_foe_flow_unbind(ppe, ppe->foe_owner[hash]);
++	if (owner) {
++		owner->hash = hash;
++		ppe->foe_owner[hash] = owner;
++	}
++
++	return 0;
+ }
+ 
+ static bool airoha_ppe_foe_commit_slot_free(struct airoha_ppe *ppe,
+@@ -1248,7 +1311,7 @@ static u32 airoha_ppe_foe_commit_hash(st
+ 		}
+ 	}
+ 
+-	return hash;
++	return 0xffff;
+ }
+ 
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+@@ -1264,13 +1327,14 @@ static void airoha_ppe_foe_remove_flow(s
+ 	} else {
+ 		hlist_del_init(&e->list);
+ 	}
+-	if (e->hash != 0xffff) {
++	if (e->hash != 0xffff && ppe->foe_owner[e->hash] == e) {
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					  AIROHA_FOE_STATE_INVALID);
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
+-		e->hash = 0xffff;
++		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false,
++					    NULL);
+ 	}
++	airoha_ppe_foe_flow_unbind(ppe, e);
+ 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 		if (e->direct_dev) {
+ 			dev_put(e->direct_dev);
+@@ -1313,7 +1377,8 @@ static int
+ airoha_ppe_foe_commit_subflow(struct airoha_ppe *ppe,
+ 			      const struct airoha_foe_entry *bridge,
+ 			      u32 hash, bool rx_wlan,
+-			      struct airoha_foe_entry *bound)
++			      struct airoha_foe_entry *bound,
++			      struct airoha_flow_table_entry *owner)
+ {
+ 	u32 mask = AIROHA_FOE_IB1_BIND_PACKET_TYPE | AIROHA_FOE_IB1_BIND_UDP;
+ 	struct airoha_foe_entry *hwe_p, hwe;
+@@ -1358,7 +1423,7 @@ airoha_ppe_foe_commit_subflow(struct air
+ 
+ 	hwe.bridge.data = bridge->bridge.data;
+ commit:
+-	err = airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	err = airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan, owner);
+ 	if (!err && bound)
+ 		memcpy(bound, &hwe, sizeof(*bound));
+ 
+@@ -1377,8 +1442,9 @@ airoha_ppe_foe_commit_subflow_entry(stru
+ 	if (!f)
+ 		return -ENOMEM;
+ 
++	f->hash = 0xffff;
+ 	err = airoha_ppe_foe_commit_subflow(ppe, &e->data, hash, rx_wlan,
+-					      &f->data);
++					      &f->data, f);
+ 	if (err) {
+ 		kfree(f);
+ 		return err;
+@@ -1386,7 +1452,6 @@ airoha_ppe_foe_commit_subflow_entry(stru
+ 
+ 	hlist_add_head(&f->l2_subflow_node, &e->l2_flows);
+ 	f->type = FLOW_TYPE_L2_SUBFLOW;
+-	f->hash = hash;
+ 
+ 	return 0;
+ }
+@@ -1407,10 +1472,11 @@ airoha_ppe_foe_commit_direct_subflow(str
+ 		return -ENOMEM;
+ 	}
+ 
++	f->hash = 0xffff;
+ 	f->direct_dev = egress;
+ 	ether_addr_copy(f->direct_addr, dest_addr);
+ 	err = airoha_ppe_foe_commit_subflow(ppe, bridge, hash, rx_wlan,
+-					      &f->data);
++					      &f->data, f);
+ 	if (err) {
+ 		f->direct_dev = NULL;
+ 		dev_put(egress);
+@@ -1419,7 +1485,6 @@ airoha_ppe_foe_commit_direct_subflow(str
+ 	}
+ 
+ 	f->type = FLOW_TYPE_L2_SUBFLOW;
+-	f->hash = hash;
+ 	hlist_add_head(&f->list, &ppe->foe_flow[index]);
+ 
+ 	return 0;
+@@ -1736,66 +1801,111 @@ static bool airoha_ppe_foe_skb_is_local(
+ 	return local;
+ }
+ 
++static bool airoha_ppe_soe_sa_live(struct airoha_ppe *ppe, u8 sa_index,
++				   u64 cookie)
++{
++	lockdep_assert_held(&ppe_lock);
++
++	return cookie && sa_index < ARRAY_SIZE(ppe->soe_sa_cookie) &&
++	       ppe->soe_sa_cookie[sa_index] == cookie;
++}
++
++u64 airoha_ppe_soe_register_sa(struct airoha_ppe *ppe, u8 sa_index)
++{
++	u64 cookie = 0;
++
++	if (!ppe || sa_index >= ARRAY_SIZE(ppe->soe_sa_cookie))
++		return 0;
++
++	spin_lock_bh(&ppe_lock);
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOE)
++	cookie = skb_ext_airoha_soe_cookie_alloc();
++#endif
++	ppe->soe_sa_cookie[sa_index] = cookie;
++	spin_unlock_bh(&ppe_lock);
++
++	/* Exhaustion disables PPE binding, but keeps normal SOE operation. */
++	return cookie;
++}
++
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOE)
+ static void airoha_ppe_soe_meta_store(struct airoha_ppe_soe_meta *meta,
+ 				      u32 key_hash, u16 foe_hash, u8 sa_index,
+-				      u8 hop)
++				      u8 hop, u64 cookie, u64 observation)
+ {
+ 	u8 seen = 1;
+ 
+-	if (READ_ONCE(meta->valid) &&
+-	    READ_ONCE(meta->key_hash) == key_hash &&
+-	    READ_ONCE(meta->foe_hash) == foe_hash &&
+-	    READ_ONCE(meta->sa_index) == sa_index &&
+-	    READ_ONCE(meta->hop) == hop &&
+-	    time_before_eq(jiffies, READ_ONCE(meta->expires)))
+-		seen = min_t(u8, READ_ONCE(meta->seen) + 1, U8_MAX);
+-
+-	WRITE_ONCE(meta->key_hash, key_hash);
+-	WRITE_ONCE(meta->foe_hash, foe_hash);
+-	WRITE_ONCE(meta->sa_index, sa_index);
+-	WRITE_ONCE(meta->hop, hop);
+-	WRITE_ONCE(meta->seen, seen);
+-	WRITE_ONCE(meta->expires,
+-		   jiffies + msecs_to_jiffies(AIROHA_PPE_SOE_META_TIMEOUT_MS));
+-	WRITE_ONCE(meta->valid, 1);
++	lockdep_assert_held(&ppe_lock);
++
++	if (meta->valid && meta->cookie == cookie &&
++	    meta->key_hash == key_hash &&
++	    meta->foe_hash == foe_hash &&
++	    meta->sa_index == sa_index &&
++	    meta->hop == hop &&
++	    time_before_eq(jiffies, meta->expires))
++		seen = min_t(unsigned int, meta->seen + 1, U8_MAX);
++
++	meta->cookie = cookie;
++	meta->observation = observation;
++	meta->key_hash = key_hash;
++	meta->foe_hash = foe_hash;
++	meta->sa_index = sa_index;
++	meta->hop = hop;
++	meta->seen = seen;
++	meta->expires = jiffies + msecs_to_jiffies(AIROHA_PPE_SOE_META_TIMEOUT_MS);
++	meta->valid = 1;
+ }
+ 
+ void airoha_ppe_soe_mark_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			     u16 hash, u8 sa_index, u8 hop)
++			     u16 hash, u8 sa_index, u8 hop, u64 cookie)
+ {
++	struct skb_ext_airoha_soe *ext;
+ 	struct airoha_ppe *ppe;
+ 	u32 ppe_hash_mask;
+ 
+ 	if (!dev || !skb)
+ 		return;
+ 
++	skb_ext_del(skb, SKB_EXT_AIROHA_SOE);
++
+ 	ppe = dev->priv;
+ 	if (!ppe || !ppe->soe_meta)
+ 		return;
+ 
+ 	ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+-	if (hash > ppe_hash_mask)
++	if (hash > ppe_hash_mask || !cookie)
+ 		return;
+ 
++	ext = skb_ext_add(skb, SKB_EXT_AIROHA_SOE);
++	if (!ext)
++		return;
++	ext->cookie = cookie;
++	ext->observation = skb_ext_airoha_soe_cookie_alloc();
++	if (!ext->observation) {
++		skb_ext_del(skb, SKB_EXT_AIROHA_SOE);
++		return;
++	}
++	ext->foe_hash = hash;
++
+ 	/* SOE decrypt completion is CPU-visible before normal routing has
+ 	 * selected the plaintext egress netdev. Keep the original encrypted FOE
+-	 * hash and SA hop briefly on the skb so airoha_dev_xmit() can finish
++	 * hash and SA incarnation on the skb so airoha_dev_xmit() can finish
+ 	 * the PPE entry once the final egress descriptor is known.
+ 	 */
+-	airoha_ppe_soe_meta_store(&ppe->soe_meta[hash], hash, hash, sa_index,
+-				  hop);
+-	ppe->foe_check_time[hash] = 0;
+-
+-	skb->mark &= ~(AIROHA_PPE_SOE_MARK_MAGIC_MASK |
+-		       AIROHA_PPE_SOE_MARK_HASH_MASK);
+-	skb->mark |= AIROHA_PPE_SOE_MARK_MAGIC |
+-		     FIELD_PREP(AIROHA_PPE_SOE_MARK_HASH_MASK, hash);
++	spin_lock_bh(&ppe_lock);
++	if (airoha_ppe_soe_sa_live(ppe, sa_index, cookie)) {
++		airoha_ppe_soe_meta_store(&ppe->soe_meta[hash], hash, hash,
++					  sa_index, hop, cookie, ext->observation);
++		ppe->foe_check_time[hash] = 0;
++	} else {
++		skb_ext_del(skb, SKB_EXT_AIROHA_SOE);
++	}
++	spin_unlock_bh(&ppe_lock);
+ }
+ 
+ bool airoha_ppe_soe_skb_marked(struct sk_buff *skb)
+ {
+-	return skb && ((skb->mark & AIROHA_PPE_SOE_MARK_MAGIC_MASK) ==
+-		       AIROHA_PPE_SOE_MARK_MAGIC);
++	return skb && skb_ext_find(skb, SKB_EXT_AIROHA_SOE);
+ }
+ 
+ void airoha_ppe_soe_xmit_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+@@ -1804,7 +1914,9 @@ void airoha_ppe_soe_xmit_skb(struct airo
+ 	struct airoha_foe_entry entry, tmpl, *hwe;
+ 	struct airoha_flow_data data = {};
+ 	struct airoha_ppe_soe_meta *meta;
++	struct skb_ext_airoha_soe *ext;
+ 	u32 ppe_hash_mask, key_hash;
++	u64 cookie, observation;
+ 	bool soe_return_path;
+ 	struct airoha_ppe *ppe;
+ 	unsigned long expires;
+@@ -1816,54 +1928,58 @@ void airoha_ppe_soe_xmit_skb(struct airo
+ 	if (!dev || !skb || !netdev)
+ 		return;
+ 
+-	if ((skb->mark & AIROHA_PPE_SOE_MARK_MAGIC_MASK) !=
+-	    AIROHA_PPE_SOE_MARK_MAGIC)
++	ext = skb_ext_find(skb, SKB_EXT_AIROHA_SOE);
++	if (!ext)
+ 		return;
++	cookie = ext->cookie;
++	observation = ext->observation;
++	key_hash = ext->foe_hash;
+ 
+ 	ppe = dev->priv;
+ 	if (!ppe || !ppe->soe_meta)
+-		goto clear_mark;
++		goto clear_meta;
+ 
+ 	ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+-	key_hash = FIELD_GET(AIROHA_PPE_SOE_MARK_HASH_MASK, skb->mark);
+ 	if (key_hash > ppe_hash_mask)
+-		goto clear_mark;
++		goto clear_meta;
++
++	err = airoha_ppe_soe_fill_inner_ipv4_data(skb, &data, &type, &l4proto);
++	if (err)
++		goto clear_meta;
++
++	spin_lock_bh(&ppe_lock);
+ 
+ 	meta = &ppe->soe_meta[key_hash];
+-	if (!READ_ONCE(meta->valid))
+-		goto clear_mark;
++	if (!meta->valid || meta->cookie != cookie ||
++	    meta->observation != observation ||
++	    !airoha_ppe_soe_sa_live(ppe, meta->sa_index, cookie))
++		goto unlock;
+ 
+-	if (READ_ONCE(meta->key_hash) != key_hash)
+-		goto clear_mark;
++	if (meta->key_hash != key_hash)
++		goto unlock;
+ 
+-	expires = READ_ONCE(meta->expires);
++	expires = meta->expires;
+ 	if (time_after(jiffies, expires)) {
+-		WRITE_ONCE(meta->valid, 0);
+-		goto clear_mark;
++		meta->valid = 0;
++		goto unlock;
+ 	}
+ 
+-	hash = READ_ONCE(meta->foe_hash);
++	hash = meta->foe_hash;
+ 	if (hash > ppe_hash_mask) {
+-		WRITE_ONCE(meta->valid, 0);
+-		goto clear_mark;
++		meta->valid = 0;
++		goto unlock;
+ 	}
+ 
+-	seen = READ_ONCE(meta->seen);
++	seen = meta->seen;
+ 	/* Wait for two CPU-visible packets so the normal egress path is proven
+ 	 * before the decrypt FOE entry is bound to hardware.
+ 	 */
+ 	if (seen <= 2)
+-		goto clear_mark;
+-
+-	err = airoha_ppe_soe_fill_inner_ipv4_data(skb, &data, &type, &l4proto);
+-	if (err)
+-		goto clear_mark;
++		goto unlock;
+ 
+-	sa_index = READ_ONCE(meta->sa_index);
+-	hop = READ_ONCE(meta->hop);
+-	WRITE_ONCE(meta->valid, 0);
+-
+-	spin_lock_bh(&ppe_lock);
++	sa_index = meta->sa_index;
++	hop = meta->hop;
++	meta->valid = 0;
+ 
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe)
+@@ -1931,16 +2047,32 @@ void airoha_ppe_soe_xmit_skb(struct airo
+ 	err = airoha_ppe_foe_entry_set_soe_fields(&entry, sa_index, hop,
+ 						  AIROHA_PPE_SOE_DEFAULT_TUNNEL_MTU);
+ 	if (!err)
+-		airoha_ppe_foe_commit_entry(ppe, &entry, hash, false);
++		airoha_ppe_foe_commit_entry(ppe, &entry, hash, false, NULL);
+ 
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+-clear_mark:
+-	skb->mark &= ~(AIROHA_PPE_SOE_MARK_MAGIC_MASK |
+-		       AIROHA_PPE_SOE_MARK_HASH_MASK);
++clear_meta:
++	skb_ext_del(skb, SKB_EXT_AIROHA_SOE);
++}
++
++#else
++void airoha_ppe_soe_mark_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			     u16 hash, u8 sa_index, u8 hop, u64 cookie)
++{
++}
++
++bool airoha_ppe_soe_skb_marked(struct sk_buff *skb)
++{
++	return false;
++}
++
++void airoha_ppe_soe_xmit_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			     struct net_device *netdev)
++{
+ }
++#endif
+ 
+-void airoha_ppe_soe_flush_sa(struct airoha_ppe *ppe, u8 sa_index)
++void airoha_ppe_soe_flush_sa(struct airoha_ppe *ppe, u8 sa_index, u64 cookie)
+ {
+ 	u32 num_entries, hash;
+ 
+@@ -1950,6 +2082,31 @@ void airoha_ppe_soe_flush_sa(struct airo
+ 	num_entries = airoha_ppe_get_total_num_entries(ppe);
+ 
+ 	spin_lock_bh(&ppe_lock);
++	if (!airoha_ppe_soe_sa_live(ppe, sa_index, cookie))
++		goto unlock;
++	ppe->soe_sa_cookie[sa_index] = 0;
++
++	/* Remove CPU staging and cached flow templates under the same lock as
++	 * all commits. Invalidating only hardware leaves both able to rebind.
++	 */
++	for (hash = 0; hash < num_entries; hash++) {
++		struct airoha_flow_table_entry *e;
++		struct hlist_node *n;
++
++		if (ppe->soe_meta && ppe->soe_meta[hash].valid &&
++		    ppe->soe_meta[hash].cookie == cookie)
++			ppe->soe_meta[hash].valid = 0;
++
++		hlist_for_each_entry_safe(e, n, &ppe->foe_flow[hash], list) {
++			if (e->soe_cookie != cookie)
++				continue;
++
++			/* The flowtable still owns e; its destroy callback frees it. */
++			hlist_del_init(&e->list);
++			airoha_ppe_foe_flow_unbind(ppe, e);
++		}
++	}
++
+ 	for (hash = 0; hash < num_entries; hash++) {
+ 		struct airoha_foe_entry *hwe;
+ 		u32 state, type;
+@@ -1980,8 +2137,9 @@ void airoha_ppe_soe_flush_sa(struct airo
+ 		hwe->ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		hwe->ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 				       AIROHA_FOE_STATE_INVALID);
+-		airoha_ppe_foe_commit_entry(ppe, hwe, hash, false);
++		airoha_ppe_foe_commit_entry(ppe, hwe, hash, false, NULL);
+ 	}
++unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
+@@ -2034,7 +2192,7 @@ static void airoha_ppe_foe_insert_entry(
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+ 			if (state != AIROHA_FOE_STATE_BIND) {
+-				e->hash = 0xffff;
++				airoha_ppe_foe_flow_unbind(ppe, e);
+ 				airoha_ppe_foe_remove_flow(ppe, e);
+ 			}
+ 			continue;
+@@ -2043,11 +2201,17 @@ static void airoha_ppe_foe_insert_entry(
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+-		pr_debug_ratelimited("airoha_ppe: commit flow hash=%04x rx_wlan=%d\n",
+-				     hash, rx_wlan);
+-		commit_done = true;
+-		e->hash = hash;
++		if (e->soe_cookie &&
++		    !airoha_ppe_soe_sa_live(ppe,
++			FIELD_GET(AIROHA_FOE_ACTDP, e->data.ipv4.data),
++			e->soe_cookie))
++			continue;
++
++		if (!airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan, e)) {
++			pr_debug_ratelimited("airoha_ppe: commit flow hash=%04x rx_wlan=%d\n",
++					     hash, rx_wlan);
++			commit_done = true;
++		}
+ 	}
+ 
+ 	if (commit_done)
+@@ -2131,17 +2295,26 @@ static int airoha_ppe_foe_flow_commit_en
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	if (soe_tunnel) {
+-		u32 commit_hash = airoha_ppe_foe_commit_hash(ppe, &e->data,
+-							     hash);
++		u32 commit_hash;
++
++		if (!airoha_ppe_soe_sa_live(ppe,
++					    FIELD_GET(AIROHA_FOE_ACTDP, e->data.ipv4.data),
++					    e->soe_cookie)) {
++			spin_unlock_bh(&ppe_lock);
++			return -ENOENT;
++		}
++		commit_hash = airoha_ppe_foe_commit_hash(ppe, &e->data, hash);
++		if (commit_hash == 0xffff) {
++			spin_unlock_bh(&ppe_lock);
++			return -ENOSPC;
++		}
+ 
+ 		err = airoha_ppe_foe_commit_entry(ppe, &e->data, commit_hash,
+-						  false);
++						  false, e);
+ 		if (err) {
+ 			spin_unlock_bh(&ppe_lock);
+ 			return err;
+ 		}
+-
+-		e->hash = commit_hash;
+ 	}
+ 	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
+ 	spin_unlock_bh(&ppe_lock);
+@@ -2183,6 +2356,11 @@ airoha_ppe_foe_flow_l2_entry_update(stru
+ 		u32 ib1, state;
+ 		int idle;
+ 
++		if (iter->hash == 0xffff) {
++			airoha_ppe_foe_remove_flow(ppe, iter);
++			continue;
++		}
++
+ 		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
+ 		if (!hwe)
+ 			continue;
+@@ -2190,7 +2368,7 @@ airoha_ppe_foe_flow_l2_entry_update(stru
+ 		ib1 = READ_ONCE(hwe->ib1);
+ 		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
+ 		if (state != AIROHA_FOE_STATE_BIND) {
+-			iter->hash = 0xffff;
++			airoha_ppe_foe_flow_unbind(ppe, iter);
+ 			airoha_ppe_foe_remove_flow(ppe, iter);
+ 			continue;
+ 		}
+@@ -2226,7 +2404,7 @@ static void airoha_ppe_foe_flow_entry_up
+ 
+ 	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+ 	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
+-		e->hash = 0xffff;
++		airoha_ppe_foe_flow_unbind(ppe, e);
+ 		goto unlock;
+ 	}
+ 
+@@ -2254,6 +2432,7 @@ static int airoha_ppe_flow_offload_repla
+ 	struct flow_action_entry *act;
+ 	u8 dsfield = 0, l4proto = 0;
+ 	struct airoha_foe_entry hwe;
++	u64 soe_cookie = 0;
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
+ 
+@@ -2434,7 +2613,8 @@ static int airoha_ppe_flow_offload_repla
+ 			goto put_smac;
+ 	}
+ 
+-	err = airoha_ppe_foe_entry_set_soe_info(&hwe, tuple, odev);
++	err = airoha_ppe_foe_entry_set_soe_info(&hwe, tuple, odev,
++						&soe_cookie);
+ 	if (err)
+ 		goto put_smac;
+ 
+@@ -2445,6 +2625,7 @@ static int airoha_ppe_flow_offload_repla
+ 	}
+ 
+ 	e->cookie = f->cookie;
++	e->soe_cookie = soe_cookie;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
+@@ -3180,6 +3361,16 @@ int airoha_ppe_init(struct airoha_eth *e
+ 	if (!ppe->foe_flow)
+ 		return -ENOMEM;
+ 
++	ppe->foe_owner = devm_kcalloc(eth->dev, ppe_num_entries,
++				      sizeof(*ppe->foe_owner), GFP_KERNEL);
++	if (!ppe->foe_owner)
++		return -ENOMEM;
++
++	ppe->foe_quarantine = devm_bitmap_zalloc(eth->dev, ppe_num_entries,
++						 GFP_KERNEL);
++	if (!ppe->foe_quarantine)
++		return -ENOMEM;
++
+ 	ppe->foe_check_time = devm_kzalloc(eth->dev,
+ 					   ppe_num_entries * sizeof(*ppe->foe_check_time),
+ 					   GFP_KERNEL);
+--- a/drivers/net/ethernet/airoha/airoha_soe.h
++++ b/drivers/net/ethernet/airoha/airoha_soe.h
+@@ -52,7 +52,7 @@ bool airoha_soe_rx_plain_skb(struct airo
+ bool airoha_soe_has_pending_rx(struct airoha_soe *soe);
+ int airoha_soe_xfrm_ppe_info(const struct dst_entry *dst,
+ 			     struct net_device *lower_dev, u8 *sa_index,
+-			     u8 *hop);
++			     u8 *hop, u64 *cookie);
+ int airoha_soe_xmit(struct airoha_soe_sa *sa, struct airoha_gdm_dev *dev,
+ 		    struct sk_buff *skb, struct xfrm_state *x);
+ #else
+@@ -117,7 +117,7 @@ static inline bool airoha_soe_has_pendin
+ 
+ static inline int airoha_soe_xfrm_ppe_info(const struct dst_entry *dst,
+ 					   struct net_device *lower_dev,
+-					   u8 *sa_index, u8 *hop)
++					   u8 *sa_index, u8 *hop, u64 *cookie)
+ {
+ 	return -EOPNOTSUPP;
+ }
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -4995,6 +4995,18 @@ static inline void skb_set_nfct(struct s
+ }
+ 
+ #ifdef CONFIG_SKB_EXTENSIONS
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOE)
++/* Immutable delayed PPE binding identity; contains no owned pointers. */
++struct skb_ext_airoha_soe {
++	u64 cookie;
++	u64 observation;
++	u16 foe_hash;
++};
++
++/* Non-reused identities survive driver unbind and module reload. */
++u64 skb_ext_airoha_soe_cookie_alloc(void);
++#endif
++
+ enum skb_ext_id {
+ #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+ 	SKB_EXT_BRIDGE_NF,
+@@ -5014,6 +5026,9 @@ enum skb_ext_id {
+ #if IS_ENABLED(CONFIG_INET_PSP)
+ 	SKB_EXT_PSP,
+ #endif
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOE)
++	SKB_EXT_AIROHA_SOE,
++#endif
+ 	SKB_EXT_NUM, /* must be last */
+ };
+ 
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -5164,7 +5164,30 @@ EXPORT_SYMBOL_GPL(skb_segment);
+ #define SKB_EXT_ALIGN_VALUE	8
+ #define SKB_EXT_CHUNKSIZEOF(x)	(ALIGN((sizeof(x)), SKB_EXT_ALIGN_VALUE) / SKB_EXT_ALIGN_VALUE)
+ 
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOE)
++/* Kept in the networking core so driver reload cannot reuse an identity. */
++static DEFINE_SPINLOCK(skb_ext_airoha_soe_cookie_lock);
++static u64 skb_ext_airoha_soe_cookie;
++
++u64 skb_ext_airoha_soe_cookie_alloc(void)
++{
++	unsigned long flags;
++	u64 cookie = 0;
++
++	spin_lock_irqsave(&skb_ext_airoha_soe_cookie_lock, flags);
++	if (skb_ext_airoha_soe_cookie != U64_MAX)
++		cookie = ++skb_ext_airoha_soe_cookie;
++	spin_unlock_irqrestore(&skb_ext_airoha_soe_cookie_lock, flags);
++
++	return cookie;
++}
++EXPORT_SYMBOL_GPL(skb_ext_airoha_soe_cookie_alloc);
++#endif
++
+ static const u8 skb_ext_type_len[] = {
++#if IS_ENABLED(CONFIG_NET_AIROHA_SOE)
++	[SKB_EXT_AIROHA_SOE] = SKB_EXT_CHUNKSIZEOF(struct skb_ext_airoha_soe),
++#endif
+ #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+ 	[SKB_EXT_BRIDGE_NF] = SKB_EXT_CHUNKSIZEOF(struct nf_bridge_info),
+ #endif
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3465,6 +3465,10 @@ static netdev_tx_t airoha_dev_xmit(struc
+ 		q->txq_stopped = true;
+ 	}
+ 
++	/* Completion can release the queue's skb as soon as q->lock drops. */
++	if (soe_decrypt_skb)
++		skb_get(skb);
++
+ 	if (netif_xmit_stopped(txq) || !netdev_xmit_more() ||
+ 	    soe_decrypt_skb)
+ 		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
+@@ -3479,8 +3483,10 @@ static netdev_tx_t airoha_dev_xmit(struc
+ 	 * the newly bound decrypt entry cannot race the CPU-transmitted packet.
+ 	 */
+ #if IS_REACHABLE(CONFIG_NET_AIROHA_SOE)
+-	if (soe_decrypt_skb)
++	if (soe_decrypt_skb) {
+ 		airoha_ppe_soe_xmit_skb(&dev->eth->ppe->dev, skb, netdev);
++		consume_skb(skb);
++	}
+ #endif
+ 
+ 	rcu_read_unlock();
