@@ -1,0 +1,175 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 11 Oct 2026 09:20:00 -0700
+Subject: [PATCH] net: airoha: replay PHY and PCS after USXGMII speed changes
+
+Queue one deferred recovery for an AN7581 GDM4 NBQ0 LAN USXGMII rate
+transition. Use the public phylink replay contract so MAC and PCS state
+are rebuilt after the PHY vendor initialization and AN restart.
+
+Restrict scheduling and replay to GDM4 NBQ0 Ethernet LAN with a USXGMII
+PHY, revalidate the current interface under RTNL, consume the queued token
+while holding RTNL, and clear pending state from ndo_stop. On PHY init or
+AN restart failure, synchronize PHY-down via the phylink link-change
+callback under the PHY lock so carrier and forwarding state are dropped.
+On success, synchronize PHY-up if the PHY already reports link, then
+restart the PHY state machine after replay has been balanced. Keep the
+work lifetime tied to the GDM device and cancel it during teardown.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -8,6 +8,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/moduleparam.h>
+ #include <linux/platform_device.h>
++#include <linux/rtnetlink.h>
+ #include <linux/tcp.h>
+ #include <linux/pcs/pcs.h>
+ #include <linux/u64_stats_sync.h>
+@@ -2778,6 +2779,8 @@
+ 	struct airoha_qdma *qdma;
+ 	int qdma_id, err;
+ 
++	WRITE_ONCE(dev->usxgmii_last_speed, SPEED_UNKNOWN);
++
+ 	/* LRO is configured on the QDMA and shared between all its devices. */
+ 	qdma = airoha_qdma_deref(dev);
+ 	qdma_id = qdma - &qdma->eth->qdma[0];
+@@ -2828,6 +2831,9 @@
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_gdm_port *port = dev->port;
+ 
++	WRITE_ONCE(dev->usxgmii_last_speed, SPEED_UNKNOWN);
++	atomic_set(&dev->usxgmii_recovery_queued, 0);
++
+ 	netif_tx_disable(netdev);
+ 	airoha_set_vip_for_gdm_port(dev, false);
+ 
+@@ -4651,6 +4657,69 @@
+ {
+ }
+ 
++static bool
++airoha_usxgmii_recovery_eligible(struct airoha_gdm_dev *dev,
++				 phy_interface_t interface, int speed)
++{
++	return dev->port->id == AIROHA_GDM4_IDX && dev->nbq == 0 &&
++	       airoha_is_lan_gdm_dev(dev) && airoha_is_7581(dev->eth) &&
++	       interface == PHY_INTERFACE_MODE_USXGMII && speed != SPEED_UNKNOWN;
++}
++
++static void airoha_usxgmii_recovery_work(struct work_struct *work)
++{
++	struct airoha_gdm_dev *dev = container_of(work, struct airoha_gdm_dev,
++						  usxgmii_recovery_work);
++	struct net_device *netdev = netdev_from_priv(dev);
++	struct phy_device *phy;
++	int ret = 0;
++
++	rtnl_lock();
++	if (atomic_xchg(&dev->usxgmii_recovery_queued, 0) == 0)
++		goto out_unlock;
++
++	if (!netif_running(netdev) || !dev->phylink ||
++	    !netdev->phydev || !airoha_is_7581(dev->eth) ||
++	    dev->port->id != AIROHA_GDM4_IDX || dev->nbq != 0 ||
++	    READ_ONCE(netdev->phydev->interface) != PHY_INTERFACE_MODE_USXGMII ||
++	    !airoha_is_lan_gdm_dev(dev))
++		goto out_unlock;
++
++	WRITE_ONCE(dev->usxgmii_recovery_running, true);
++	phylink_replay_link_begin(dev->phylink);
++
++	phy = netdev->phydev;
++	mutex_lock(&phy->lock);
++	ret = phy_init_hw(phy);
++	if (!ret)
++		ret = _phy_start_aneg(phy);
++	if (ret) {
++		phy->link = false;
++		phy->eee_active = false;
++		phy->enable_tx_lpi = false;
++		phy->phy_link_change(phy, false);
++	} else if (phy->link) {
++		phy->phy_link_change(phy, true);
++	}
++	mutex_unlock(&phy->lock);
++
++	/* Synchronize PHY state before balancing replay on PHY errors or recovery. */
++	phylink_replay_link_end(dev->phylink);
++	if (!ret) {
++		/* Restart polling as a normal PHY stop/start cycle would. */
++		phy_stop(phy);
++		phy_start(phy);
++	}
++	WRITE_ONCE(dev->usxgmii_recovery_running, false);
++	if (ret)
++		netdev_err(netdev, "USXGMII paired PHY replay failed: %d\n", ret);
++	else
++		netdev_info(netdev, "USXGMII paired PHY/PCS replay completed\n");
++
++out_unlock:
++	rtnl_unlock();
++}
++
+ static void airoha_mac_link_up(struct phylink_config *config, struct phy_device *phy,
+ 			       unsigned int mode, phy_interface_t interface,
+ 			       int speed, int duplex, bool tx_pause, bool rx_pause)
+@@ -4661,6 +4730,16 @@
+ 	struct airoha_eth *eth = dev->eth;
+ 	u32 frag_size_tx, frag_size_rx;
+ 	u32 mask, val;
++	int previous_speed;
++
++	if (airoha_usxgmii_recovery_eligible(dev, interface, speed)) {
++		previous_speed = READ_ONCE(dev->usxgmii_last_speed);
++		WRITE_ONCE(dev->usxgmii_last_speed, speed);
++		if (previous_speed != SPEED_UNKNOWN && previous_speed != speed &&
++		    !READ_ONCE(dev->usxgmii_recovery_running) &&
++		    atomic_cmpxchg(&dev->usxgmii_recovery_queued, 0, 1) == 0)
++			schedule_work(&dev->usxgmii_recovery_work);
++	}
+ 
+ 	/* TX/RX frag is configured only for GDM4 */
+ 	if (port->id != AIROHA_GDM4_IDX)
+@@ -4850,6 +4929,10 @@
+ 	device_set_node(&netdev->dev, of_fwnode_handle(of_node_get(np)));
+ 	dev = netdev_priv(netdev);
+ 	u64_stats_init(&dev->stats.syncp);
++	INIT_WORK(&dev->usxgmii_recovery_work, airoha_usxgmii_recovery_work);
++	atomic_set(&dev->usxgmii_recovery_queued, 0);
++	dev->usxgmii_recovery_running = false;
++	dev->usxgmii_last_speed = SPEED_UNKNOWN;
+ 	for (i = 0; i < ARRAY_SIZE(dev->txq_lock); i++)
+ 		spin_lock_init(&dev->txq_lock[i]);
+ 	dev->port = port;
+@@ -4992,6 +5075,7 @@
+ 			netdev = netdev_from_priv(dev);
+ 			if (netdev->reg_state == NETREG_REGISTERED)
+ 				unregister_netdev(netdev);
++			cancel_work_sync(&dev->usxgmii_recovery_work);
+ 		}
+ 	}
+ }
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -14,6 +14,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
++#include <linux/workqueue.h>
+ #include <net/dsa.h>
+ 
+ struct airoha_soe;
+@@ -699,6 +700,10 @@
+ 			    u32 msg0, u32 msg1, u32 msg2);
+ 
+ 	struct airoha_hw_stats stats;
++	struct work_struct usxgmii_recovery_work;
++	atomic_t usxgmii_recovery_queued;
++	bool usxgmii_recovery_running;
++	int usxgmii_last_speed;
+ 
+ 	/* Serialize netdev_tx_completed_queue() calls per TX queue during
+ 	 * QDMA migration.
