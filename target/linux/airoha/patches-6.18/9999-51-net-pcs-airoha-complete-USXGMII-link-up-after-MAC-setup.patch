@@ -1,0 +1,194 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 11 Oct 2026 05:20:05 -0700
+Subject: [PATCH] net: pcs: airoha: complete USXGMII link up after MAC setup
+
+phylink calls pcs_link_up() before mac_link_up(). Airoha currently opens
+its XFI MPI/MBI interfaces in the PCS callback, before the MAC callback
+updates the GDM4 fragment sizes for the resolved rate. A relink can
+therefore expose the new PCS rate while FE still has the old fragments.
+
+On an initialized AN7581 Ethernet USXGMII port, keep the interfaces
+stopped through rate setup, defer the port MAC logic reset until the next
+resolved speed has been programmed, and enable the data path from the
+post-MAC completion callback. Clear pending state at link-down and
+pre-config, and commit the applied speed only after completion. Other
+ports, modes and invalid-speed fallback retain their existing enable
+path.
+
+The completion callback also applies the final resolved TX/RX pause
+directions for AN7581 Ethernet and PON USXGMII providers, since the
+previous permit_pause_to_mac handling could leave the hardware different
+from the negotiated or manually selected pause settings. Disable pause
+in half duplex and preserve unrelated register fields.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -1056,11 +1056,24 @@
+ 	struct airoha_pcs_priv *priv = port->priv;
+ 	const struct airoha_pcs_match_data *data;
+ 	struct airoha_pcs_maps *maps;
++	bool defer_mac;
+ 	int ret = 0;
++	u32 cfg;
+ 
+ 	maps = &priv->maps[port->index];
+ 	data = priv->data;
+ 
++	port->mac_link_up_pending = false;
++	defer_mac = port->initialized && interface == PHY_INTERFACE_MODE_USXGMII &&
++		    (device_is_compatible(priv->dev, "airoha,an7581-pcs-eth") ||
++		     device_is_compatible(priv->dev, "airoha,an7581-pcs-pon"));
++	if (defer_mac)
++		regmap_set_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
++				AIROHA_PCS_XFI_RXMPI_STOP |
++				AIROHA_PCS_XFI_RXMBI_STOP |
++				AIROHA_PCS_XFI_TXMPI_STOP |
++				AIROHA_PCS_XFI_TXMBI_STOP);
++
+ 	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED &&
+ 	    interface == PHY_INTERFACE_MODE_SGMII) {
+ 		regmap_update_bits(maps->hsgmii_rate_adp,
+@@ -1106,6 +1119,36 @@
+ 	if (data->link_up)
+ 		data->link_up(priv, port->index);
+ 
++	if (port->mac_reset_pending && !ret &&
++	    interface == PHY_INTERFACE_MODE_USXGMII) {
++		regmap_set_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
++				AIROHA_PCS_XFI_RXMPI_STOP |
++				AIROHA_PCS_XFI_RXMBI_STOP |
++				AIROHA_PCS_XFI_TXMPI_STOP |
++				AIROHA_PCS_XFI_TXMBI_STOP);
++		if (!regmap_read(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG, &cfg)) {
++			/* Copper negotiation can outlast link-down. Reset the
++			 * port MAC only after the next resolved speed is applied.
++			 */
++			usleep_range(1000, 2000);
++			regmap_clear_bits(maps->pcs_mac,
++					  AIROHA_PCS_XFI_MAC_XFI_LOGIC_RST,
++					  AIROHA_PCS_XFI_MAC_LOGIC_RST);
++			regmap_set_bits(maps->pcs_mac,
++					AIROHA_PCS_XFI_MAC_XFI_LOGIC_RST,
++					AIROHA_PCS_XFI_MAC_LOGIC_RST);
++			usleep_range(1000, 2000);
++			regmap_write(maps->pcs_mac,
++				     AIROHA_PCS_XFI_MAC_XFI_GIB_CFG, cfg);
++			port->mac_reset_pending = false;
++		}
++	}
++
++	if (!ret && defer_mac) {
++		port->mac_link_up_pending = true;
++		return;
++	}
++
+ 	/* BPI BMI enable */
+ 	regmap_clear_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
+ 			  AIROHA_PCS_XFI_RXMPI_STOP |
+@@ -1117,14 +1160,75 @@
+ 		WRITE_ONCE(port->usxgmii_link_speed, speed);
+ }
+ 
++static int airoha_pcs_link_up_complete(struct phylink_pcs *pcs,
++				       unsigned int neg_mode,
++				       phy_interface_t interface,
++				       int speed, int duplex,
++				       bool tx_pause, bool rx_pause)
++{
++	struct airoha_pcs_port *port = to_airoha_pcs_port(pcs);
++	struct airoha_pcs_maps *maps = &port->priv->maps[port->index];
++	u32 pause = 0;
++	int ret;
++
++	if (!port->mac_link_up_pending || !port->initialized ||
++	    interface != PHY_INTERFACE_MODE_USXGMII ||
++	    port->interface != interface ||
++	    (!device_is_compatible(port->priv->dev, "airoha,an7581-pcs-eth") &&
++	     !device_is_compatible(port->priv->dev, "airoha,an7581-pcs-pon")))
++		return 0;
++
++	/* permit_pause_to_mac is not the resolved or manually overridden
++	 * direction. Apply the final values as mac_link_up() does, after any
++	 * reset and before enabling traffic, without touching STOP or fragment
++	 * bits.
++	 */
++	if (duplex == DUPLEX_FULL) {
++		if (tx_pause)
++			pause |= AIROHA_PCS_XFI_TX_FC_EN;
++		if (rx_pause)
++			pause |= AIROHA_PCS_XFI_RX_FC_EN;
++	}
++	ret = regmap_update_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
++				 AIROHA_PCS_XFI_TX_FC_EN | AIROHA_PCS_XFI_RX_FC_EN,
++				 pause);
++	if (ret) {
++		dev_err_ratelimited(port->priv->dev,
++				    "failed to configure resolved pause: %d\n",
++				    ret);
++		return ret;
++	}
++
++	/* The MAC has now programmed the matching FE fragment sizes and pause. */
++	ret = regmap_clear_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
++				AIROHA_PCS_XFI_RXMPI_STOP |
++				AIROHA_PCS_XFI_RXMBI_STOP |
++				AIROHA_PCS_XFI_TXMPI_STOP |
++				AIROHA_PCS_XFI_TXMBI_STOP);
++	if (ret)
++		return ret;
++
++	port->mac_link_up_pending = false;
++	WRITE_ONCE(port->usxgmii_link_speed, speed);
++
++	return 0;
++}
++
+ static void airoha_pcs_link_down(struct phylink_pcs *pcs)
+ {
+ 	struct airoha_pcs_port *port = to_airoha_pcs_port(pcs);
+ 	struct airoha_pcs_priv *priv = port->priv;
+ 	struct airoha_pcs_maps *maps;
++	bool reset_mac;
+ 
+ 	maps = &priv->maps[port->index];
+-
++	port->mac_link_up_pending = false;
++	reset_mac = port->initialized &&
++		    port->interface == PHY_INTERFACE_MODE_USXGMII &&
++		    READ_ONCE(port->usxgmii_link_speed) != SPEED_UNKNOWN &&
++		    device_is_compatible(priv->dev, "airoha,an7581-pcs-eth");
++	if (reset_mac)
++		port->mac_reset_pending = true;
+ 	WRITE_ONCE(port->usxgmii_link_speed, SPEED_UNKNOWN);
+ 
+ 	/* MPI MBI disable */
+@@ -1147,6 +1251,8 @@
+ 	WRITE_ONCE(port->usxgmii_link_speed, SPEED_UNKNOWN);
+ 
+ 	port->initialized = false;
++	port->mac_reset_pending = false;
++	port->mac_link_up_pending = false;
+ 
+ 	/* Select HSGMII or USXGMII in SCU regs */
+ 	airoha_pcs_setup_scu(priv, port->index, interface);
+@@ -1217,6 +1323,7 @@
+ 	.pcs_config = airoha_pcs_config,
+ 	.pcs_an_restart = airoha_pcs_an_restart,
+ 	.pcs_link_up = airoha_pcs_link_up,
++	.pcs_link_up_complete = airoha_pcs_link_up_complete,
+ 	.pcs_link_down = airoha_pcs_link_down,
+ };
+ 
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1677,6 +1677,8 @@
+ 	int usxgmii_link_speed;
+ 	phy_interface_t interface;
+ 	bool initialized;
++	bool mac_reset_pending;
++	bool mac_link_up_pending;
+ 
+ 	struct phylink_pcs pcs;
+ };
