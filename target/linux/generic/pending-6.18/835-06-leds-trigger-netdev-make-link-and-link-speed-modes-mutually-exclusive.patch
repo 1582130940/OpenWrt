@@ -1,0 +1,66 @@
+From: M1s4k1 <zhaokunyu@xd.com>
+Date: Fri, 23 Oct 2026 14:10:51 +0800
+Subject: [PATCH] leds: trigger: netdev: make link and link-speed modes mutually exclusive
+
+The generic link mode and the per-speed link modes are mutually
+exclusive, but the sysfs store rejects writes only after both are set.
+Hardware control seeding can leave trigger_data->mode with both bits, so
+a following write of 1 to the generic link attribute fails with -EINVAL.
+
+When enabling the generic link mode, clear all speed-specific link bits;
+when enabling a speed-specific mode, clear the generic link bit. When
+disabling a bit, clear only that bit. This keeps the modes exclusive
+without rejecting stores.
+
+Signed-off-by: M1s4k1 <zhaokunyu@xd.com>
+---
+--- a/drivers/leds/trigger/ledtrig-netdev.c
++++ b/drivers/leds/trigger/ledtrig-netdev.c
+@@ -400,20 +400,35 @@
+ 	mutex_lock(&trigger_data->lock);
+ 
+ 	mode = trigger_data->mode;
+-	if (state)
++	if (state) {
++		switch (attr) {
++		case TRIGGER_NETDEV_LINK:
++			/* Generic link mode is mutually exclusive with the
++			 * link-speed-specific modes. When hw-control seeding
++			 * already set both bits, writing the generic link
++			 * attribute must not fail with -EINVAL.
++			 */
++			clear_bit(TRIGGER_NETDEV_LINK_10, &mode);
++			clear_bit(TRIGGER_NETDEV_LINK_100, &mode);
++			clear_bit(TRIGGER_NETDEV_LINK_1000, &mode);
++			clear_bit(TRIGGER_NETDEV_LINK_2500, &mode);
++			clear_bit(TRIGGER_NETDEV_LINK_5000, &mode);
++			clear_bit(TRIGGER_NETDEV_LINK_10000, &mode);
++			break;
++		case TRIGGER_NETDEV_LINK_10:
++		case TRIGGER_NETDEV_LINK_100:
++		case TRIGGER_NETDEV_LINK_1000:
++		case TRIGGER_NETDEV_LINK_2500:
++		case TRIGGER_NETDEV_LINK_5000:
++		case TRIGGER_NETDEV_LINK_10000:
++			clear_bit(TRIGGER_NETDEV_LINK, &mode);
++			break;
++		default:
++			break;
++		}
+ 		set_bit(bit, &mode);
+-	else
++	} else {
+ 		clear_bit(bit, &mode);
+-
+-	if (test_bit(TRIGGER_NETDEV_LINK, &mode) &&
+-	    (test_bit(TRIGGER_NETDEV_LINK_10, &mode) ||
+-	     test_bit(TRIGGER_NETDEV_LINK_100, &mode) ||
+-	     test_bit(TRIGGER_NETDEV_LINK_1000, &mode) ||
+-	     test_bit(TRIGGER_NETDEV_LINK_2500, &mode) ||
+-	     test_bit(TRIGGER_NETDEV_LINK_5000, &mode) ||
+-	     test_bit(TRIGGER_NETDEV_LINK_10000, &mode))) {
+-		mutex_unlock(&trigger_data->lock);
+-		return -EINVAL;
+ 	}
+ 
+ 	cancel_delayed_work(&trigger_data->work);
