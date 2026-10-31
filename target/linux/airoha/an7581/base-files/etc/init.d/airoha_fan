@@ -18,32 +18,68 @@ find_nct7802()
 	echo "/sys/class/hwmon/hwmon5" # fallback
 }
 
+fan_ready()
+{
+	local hwmon="$1"
+	local attr
+
+	[ "$(cat "$hwmon/name" 2>/dev/null)" = "nct7802" ] || return 1
+	for attr in pwm1 pwm1_enable \
+		    pwm1_auto_point1_temp pwm1_auto_point2_temp \
+		    pwm1_auto_point3_temp pwm1_auto_point4_temp \
+		    pwm1_auto_point5_temp pwm1_auto_point1_pwm \
+		    pwm1_auto_point2_pwm pwm1_auto_point3_pwm \
+		    pwm1_auto_point4_pwm; do
+		[ -w "$hwmon/$attr" ] || return 1
+	done
+}
+
+fan_write()
+{
+	local hwmon="$1"
+	local attr="$2"
+	local val="$3"
+
+	if ! echo "$val" > "$hwmon/$attr"; then
+		echo 255 > "$hwmon/pwm1"
+		return 1
+	fi
+}
+
 boot()
 {
 	case $(board_name) in
 	gemtek,w1700k-ubi|\
 	gemtek,xr1710g-ubi)
 		hwmon=$(find_nct7802)
+		fan_ready "$hwmon" || return 1
 
 		# Temporarily disable automatic fan control to configure curve
-		echo 1 > $hwmon/pwm1_enable
+		echo 1 > $hwmon/pwm1_enable || return 1
+
+		# Start at the lowest curve duty. Writing 255 here would leave
+		# the NCT7802 smart fan ramping down one step per second after
+		# automatic control is re-enabled.
+		fan_write "$hwmon" pwm1 54 || return 1
 
 		# Match trigger points from vendor firmware
-		echo 40000 > $hwmon/pwm1_auto_point1_temp
-		echo 50000 > $hwmon/pwm1_auto_point2_temp
-		echo 60000 > $hwmon/pwm1_auto_point3_temp
-		echo 70000 > $hwmon/pwm1_auto_point4_temp
-		echo 80000 > $hwmon/pwm1_auto_point5_temp
+		fan_write "$hwmon" pwm1_auto_point1_temp 40000 || return 1
+		fan_write "$hwmon" pwm1_auto_point2_temp 50000 || return 1
+		fan_write "$hwmon" pwm1_auto_point3_temp 60000 || return 1
+		fan_write "$hwmon" pwm1_auto_point4_temp 70000 || return 1
+		fan_write "$hwmon" pwm1_auto_point5_temp 80000 || return 1
 
 		# Match fan speed from vendor firmware
-		echo 54  > $hwmon/pwm1_auto_point1_pwm
-		echo 69  > $hwmon/pwm1_auto_point2_pwm
-		echo 95  > $hwmon/pwm1_auto_point3_pwm
-		echo 199 > $hwmon/pwm1_auto_point4_pwm
+		fan_write "$hwmon" pwm1_auto_point1_pwm 54  || return 1
+		fan_write "$hwmon" pwm1_auto_point2_pwm 69  || return 1
+		fan_write "$hwmon" pwm1_auto_point3_pwm 95  || return 1
+		fan_write "$hwmon" pwm1_auto_point4_pwm 199 || return 1
 
 		# Re-enable automatic fan control
-		echo 2 > $hwmon/pwm1_enable
+		echo 2 > $hwmon/pwm1_enable || {
+			echo 255 > $hwmon/pwm1
+			return 1
+		}
 		;;
 	esac
 }
-
