@@ -1,0 +1,13 @@
+#!/bin/sh
+
+# Default AN7581 packet steering to all-CPU mode. The netifd pairing mode
+# assigns mt7996 a single-CPU rps mask, which defeats per-flow RPS
+# spreading for NPU-bypassed traffic. Explicit user settings are kept.
+
+[ -n "$(uci -q get network.@globals[0].packet_steering)" ] && exit 0
+
+uci -q get network.@globals[0] >/dev/null 2>&1 || uci -q set network.globals='globals'
+uci -q set network.@globals[0].packet_steering='2'
+uci -q commit network
+
+exit 0
