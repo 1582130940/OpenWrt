@@ -1,0 +1,28 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Subject: [PATCH] net: airoha: reserve PSE pages for the WDMA queues
+
+The PPE hands Wi-Fi-bound flows to the WDMA through CDM4 queue index 0
+and 1, carrying the NBQ in the FOE entry. Their PSE pages come from the
+same pool as every wired queue, and airoha_fe_pse_ports_init() leaves
+them unreserved: a burst of CDM3 statistics traffic from wired flows can
+drain the pool and backpressure the WDMA, stalling NPU-offloaded Wi-Fi
+traffic on an otherwise idle radio.
+
+Reserve pages for CDM4 queues 0 and 1 like the other offload queues.
+Queues 2 and 3 stay unreserved, and queues 4 and up keep their existing
+reservation, so the wired paths lose only the headroom that was already
+shared.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -326,5 +326,8 @@ static void airoha_fe_pse_ports_init(struct airoha_eth *eth)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM3, q, 0);
+ 	/* CDM4 */
++	for (q = 0; q < 2; q++)
++		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
++					 PSE_QUEUE_RSV_PAGES);
+ 	for (q = 4; q < pse_port_num_queues[FE_PSE_PORT_CDM4]; q++)
+ 		airoha_fe_set_pse_oq_rsv(eth, FE_PSE_PORT_CDM4, q,
+ 					 PSE_QUEUE_RSV_PAGES);
