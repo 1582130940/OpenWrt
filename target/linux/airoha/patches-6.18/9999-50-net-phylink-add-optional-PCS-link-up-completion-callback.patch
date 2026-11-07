@@ -1,0 +1,150 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sat, 7 Nov 2026 00:57:58 -0800
+Subject: [PATCH] net: phylink: add optional PCS link-up completion callback
+
+A PCS that owns data-path or flow-control registers may need to defer
+enabling traffic until after mac_link_up() has applied the resolved rate
+and may need the same final pause settings as the MAC. The existing PCS
+callbacks cannot report a programming failure before carrier is
+published.
+
+Add an optional PCS completion callback invoked after mac_link_up(),
+before LPI activation and carrier publication. Pass the final TX/RX pause
+enables, including receive pause required for PHY rate matching. Return
+completion errors from link-up before enabling LPI or reporting carrier.
+On failure, balance the partial link-up with link-down and clear
+old_link_state so the normal in-band PCS poll can retry. Other modes
+still require a resolve event.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -987,6 +987,20 @@
+ 		pcs->ops->pcs_link_up(pcs, neg_mode, interface, speed, duplex);
+ }
+ 
++static int phylink_pcs_link_up_complete(struct phylink_pcs *pcs,
++					unsigned int neg_mode,
++					phy_interface_t interface,
++					int speed, int duplex,
++					bool tx_pause, bool rx_pause)
++{
++	if (pcs && pcs->ops->pcs_link_up_complete)
++		return pcs->ops->pcs_link_up_complete(pcs, neg_mode, interface,
++						      speed, duplex, tx_pause,
++						      rx_pause);
++
++	return 0;
++}
++
+ static void phylink_pcs_link_down(struct phylink_pcs *pcs)
+ {
+ 	if (pcs && pcs->ops->pcs_link_down)
+@@ -1632,11 +1646,11 @@
+ 	pl->mac_enable_tx_lpi = true;
+ }
+ 
+-static void phylink_link_up(struct phylink *pl,
+-			    struct phylink_link_state link_state)
++static int phylink_link_up(struct phylink *pl,
++			   struct phylink_link_state link_state)
+ {
+ 	struct net_device *ndev = pl->netdev;
+-	int speed, duplex;
++	int speed, duplex, ret;
+ 	bool rx_pause;
+ 
+ 	speed = link_state.speed;
+@@ -1673,6 +1687,13 @@
+ 				 pl->cur_interface, speed, duplex,
+ 				 !!(link_state.pause & MLO_PAUSE_TX), rx_pause);
+ 
++	ret = phylink_pcs_link_up_complete(pl->pcs, pl->pcs_neg_mode,
++					   pl->cur_interface, speed, duplex,
++					   !!(link_state.pause & MLO_PAUSE_TX),
++					   rx_pause);
++	if (ret)
++		return ret;
++
+ 	if (pl->mac_supports_eee && pl->phy_enable_tx_lpi)
+ 		phylink_activate_lpi(pl);
+ 
+@@ -1684,6 +1705,8 @@
+ 		     phy_speed_to_str(link_state.speed),
+ 		     phy_duplex_to_str(link_state.duplex),
+ 		     phylink_pause_to_str(link_state.pause));
++
++	return 0;
+ }
+ 
+ static void phylink_link_down(struct phylink *pl)
+@@ -1814,8 +1837,14 @@
+ 		pl->old_link_state = link_state.link;
+ 		if (!link_state.link)
+ 			phylink_link_down(pl);
+-		else
+-			phylink_link_up(pl, link_state);
++		else if (phylink_link_up(pl, link_state)) {
++			/* Do not publish carrier after failed PCS programming.
++			 * Tear down the partial link; the normal PCS poll can
++			 * retry without a tight resolve loop.
++			 */
++			pl->old_link_state = false;
++			phylink_link_down(pl);
++		}
+ 	}
+ 	if (!link_state.link && retrigger) {
+ 		pl->link_failed = false;
+--- a/include/linux/phylink.h
++++ b/include/linux/phylink.h
+@@ -499,6 +499,10 @@
+  * @pcs_an_restart: restart 802.3z BaseX autonegotiation.
+  * @pcs_link_up: program the PCS for the resolved link configuration
+  *               (where necessary).
++ * @pcs_link_up_complete: optionally enable the PCS data path after the MAC
++ *                       has applied the resolved link configuration, including
++ *                       the final TX/RX pause directions supplied to the MAC.
++ *                       Return an error to keep carrier down on failure.
+  * @pcs_link_down: tear down link between MAC and PCS.
+  * @pcs_disable_eee: optional notification to PCS that EEE has been disabled
+  *		     at the MAC.
+@@ -527,6 +531,11 @@
+ 	void (*pcs_an_restart)(struct phylink_pcs *pcs);
+ 	void (*pcs_link_up)(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 			    phy_interface_t interface, int speed, int duplex);
++	int (*pcs_link_up_complete)(struct phylink_pcs *pcs,
++				    unsigned int neg_mode,
++				    phy_interface_t interface,
++				    int speed, int duplex,
++				    bool tx_pause, bool rx_pause);
+ 	void (*pcs_link_down)(struct phylink_pcs *pcs);
+ 	void (*pcs_disable_eee)(struct phylink_pcs *pcs);
+ 	void (*pcs_enable_eee)(struct phylink_pcs *pcs);
+@@ -664,6 +673,26 @@
+ 		 phy_interface_t interface, int speed, int duplex);
+ 
+ /**
++ * pcs_link_up_complete() - enable the data path after MAC configuration
++ * @pcs: a pointer to a &struct phylink_pcs.
++ * @neg_mode: link negotiation mode
++ * @interface: link interface mode
++ * @speed: resolved link speed
++ * @duplex: resolved link duplex
++ * @tx_pause: resolved transmit pause enablement supplied to the MAC
++ * @rx_pause: resolved receive pause enablement, including PHY rate matching
++ *
++ * Optional callback made after mac_link_up(), before LPI activation and
++ * carrier publication. A PCS may keep its data interfaces stopped in
++ * pcs_link_up() until the MAC has applied the resolved link parameters.
++ * Callbacks without this method retain their existing link-up behavior.
++ * Return: zero on success or a negative error before carrier publication.
++ */
++int pcs_link_up_complete(struct phylink_pcs *pcs, unsigned int neg_mode,
++			 phy_interface_t interface, int speed, int duplex,
++			 bool tx_pause, bool rx_pause);
++
++/**
+  * pcs_link_down() - tear down link between MAC and PCS
+  * @pcs: a pointer to a &struct phylink_pcs.
+  *
