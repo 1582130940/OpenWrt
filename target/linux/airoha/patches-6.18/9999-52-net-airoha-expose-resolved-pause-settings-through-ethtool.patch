@@ -1,0 +1,60 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sat, 7 Nov 2026 00:57:58 -0800
+Subject: [PATCH] net: airoha: expose resolved pause settings through ethtool
+
+The Airoha Ethernet ethtool operations lack pause configuration
+callbacks, even though the PCS now applies the final resolved TX/RX pause
+directions from link-up completion.
+
+Wire the phylink pause helpers into ethtool. Accept changes only for
+direct AN7581 GDM2/GDM4 NBQ0 ports with a USXGMII PHY, leaving fixed,
+shared and unsupported paths rejected. Configuration queries report
+intent and PHY negotiation, not a hardware readback or pause-frame
+counters.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3675,6 +3675,32 @@
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
++static void airoha_ethtool_get_pauseparam(struct net_device *netdev,
++					  struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	phylink_ethtool_get_pauseparam(dev->phylink, pause);
++}
++
++static int airoha_ethtool_set_pauseparam(struct net_device *netdev,
++					 struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct phy_device *phydev = netdev->phydev;
++
++	/* Only these direct AN7581 USXGMII ports apply resolved pause in PCS.
++	 * Do not claim control of the internal switch link or another SoC.
++	 */
++	if (!airoha_is_7581(dev->eth) ||
++	    (dev->port->id != AIROHA_GDM2_IDX &&
++	     dev->port->id != AIROHA_GDM4_IDX) || dev->nbq || !phydev ||
++	    phydev->interface != PHY_INTERFACE_MODE_USXGMII)
++		return -EOPNOTSUPP;
++
++	return phylink_ethtool_set_pauseparam(dev->phylink, pause);
++}
++
+ static int airoha_qdma_set_chan_tx_sched(struct net_device *netdev,
+ 					 int channel, enum tx_sched_mode mode,
+ 					 const u16 *weights, u8 n_weights)
+@@ -4562,6 +4588,8 @@
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
+ 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
++	.get_pauseparam		= airoha_ethtool_get_pauseparam,
++	.set_pauseparam		= airoha_ethtool_set_pauseparam,
+ 	.get_link		= ethtool_op_get_link,
+ };
+ 
