@@ -1,0 +1,43 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: skip the unused RRO msdu_pg buffers
+
+mt7996_wed_rro_init() allocates MT7996_RRO_MSDU_PG_CR_CNT buffers of
+MT7996_RRO_MSDU_PG_SIZE_PER_CR for every device, 512 KiB of coherent DMA
+from the NPU memory pool on an AN7581 board.
+
+MT7996 runs HWRRO v3 and never programs MT_RRO_MSDU_PG_SEG_ADDR0; only
+the older generation reaches the loop that publishes the addresses. Keep
+the allocation for those chips and skip it on MT7996. The reset path
+already tolerates a NULL buffer.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1105,16 +1105,17 @@ static int mt7996_wed_rro_init(struct mt
+ #endif /* CONFIG_NET_MEDIATEK_SOC_WED */
+ 	}
+ 
+-	for (i = 0; i < ARRAY_SIZE(dev->wed_rro.msdu_pg); i++) {
+-		ptr = dmam_alloc_coherent(dev->mt76.dma_dev,
+-					  MT7996_RRO_MSDU_PG_SIZE_PER_CR,
+-					  &dev->wed_rro.msdu_pg[i].phy_addr,
+-					  GFP_KERNEL);
+-		if (!ptr)
+-			return -ENOMEM;
+-
+-		dev->wed_rro.msdu_pg[i].ptr = ptr;
++	if (!is_mt7996(&dev->mt76)) {
++		for (i = 0; i < ARRAY_SIZE(dev->wed_rro.msdu_pg); i++) {
++			ptr = dmam_alloc_coherent(dev->mt76.dma_dev,
++						  MT7996_RRO_MSDU_PG_SIZE_PER_CR,
++						  &dev->wed_rro.msdu_pg[i].phy_addr,
++						  GFP_KERNEL);
++			if (!ptr)
++				return -ENOMEM;
+ 
++			dev->wed_rro.msdu_pg[i].ptr = ptr;
++		}
+ 	}
+ 
+ 	if (!mtk_wed_device_active(&dev->mt76.mmio.wed) &&
