@@ -1,0 +1,23 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: phy: realtek: initialize hwmon on RTL8261x
+
+rtl8261x_probe() returns without registering the temperature sensor, so
+the RTL8261C/D and RTL8261CE 10G PHYs expose no hwmon device even when
+CONFIG_REALTEK_PHY_HWMON is enabled. rtl826x_probe() already calls
+rtl822x_hwmon_init() at the end of probe; do the same for the newer
+variant so their temperature can be monitored.
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -456,6 +456,9 @@ static int rtl8261x_probe(struct phy_dev
+ 		return -ENODEV;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_REALTEK_PHY_HWMON))
++		return rtl822x_hwmon_init(phydev);
++
+ 	return 0;
+ }
+ 
