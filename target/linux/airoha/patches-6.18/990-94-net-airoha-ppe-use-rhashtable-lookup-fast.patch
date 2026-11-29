@@ -1,0 +1,63 @@
+From: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+Subject: [PATCH] net: airoha: ppe: use rhashtable_lookup_fast() for flow_table lookups
+
+airoha_ppe_flow_offload_replace(), airoha_ppe_flow_offload_destroy(), and
+airoha_ppe_flow_offload_stats() call rhashtable_lookup() on eth->flow_table
+without holding rcu_read_lock(), triggering PROVE_RCU=y suspicious RCU
+usage warnings in __rhashtable_lookup().
+
+Every caller of these helpers enters through airoha_ppe_flow_offload_cmd()
+from airoha_ppe_setup_tc_block_cb() while holding flow_offload_mutex, which
+serializes all insertions, removals, and kfree() lifetime transitions on
+eth->flow_table entries. Switch all three lookup sites to
+rhashtable_lookup_fast() (which manages its own internal RCU read-side
+critical section while flow_offload_mutex guarantees object stability
+across the call) and enforce the locking invariant with
+lockdep_assert_held(&flow_offload_mutex) in airoha_ppe_flow_offload_cmd().
+
+Signed-off-by: genshanxinli <127909456+genshanxinli@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -2247,8 +2247,8 @@ static int airoha_ppe_flow_offload_repla
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
+ 
+-	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params))
++	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params))
+ 		return -EEXIST;
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+@@ -2465,8 +2465,8 @@ static int airoha_ppe_flow_offload_destr
+ {
+ 	struct airoha_flow_table_entry *e;
+ 
+-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params);
++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params);
+ 	if (!e)
+ 		return -ENOENT;
+ 
+@@ -2526,8 +2526,8 @@ static int airoha_ppe_flow_offload_stats
+ 	struct airoha_flow_table_entry *e;
+ 	u32 idle;
+ 
+-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params);
++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params);
+ 	if (!e)
+ 		return -ENOENT;
+ 
+@@ -2549,6 +2549,8 @@ static int airoha_ppe_flow_offload_stats
+ static int airoha_ppe_flow_offload_cmd(struct airoha_eth *eth,
+ 				       struct flow_cls_offload *f)
+ {
++	lockdep_assert_held(&flow_offload_mutex);
++
+ 	switch (f->command) {
+ 	case FLOW_CLS_REPLACE:
+ 		return airoha_ppe_flow_offload_replace(eth, f);
