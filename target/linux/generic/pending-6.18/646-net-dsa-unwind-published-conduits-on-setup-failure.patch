@@ -1,0 +1,197 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Tue, 8 Dec 2026 05:16:56 -0800
+Subject: [PATCH] net: dsa: unwind published conduits before releasing ports
+
+Clear the failing conduit's CPU port after undoing setup. Unwind the
+successfully registered CPU conduits and drain network readers before
+tearing down ports or releasing their memory.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -1356,7 +1356,9 @@
+ static inline bool netdev_uses_dsa(const struct net_device *dev)
+ {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+-	return dev->dsa_ptr && dev->dsa_ptr->rcv;
++	struct dsa_port *dp = smp_load_acquire(&dev->dsa_ptr);
++
++	return dp && dp->rcv;
+ #endif
+ 	return false;
+ }
+@@ -1379,8 +1381,19 @@
+ 						__be16 *proto, int *offset)
+ {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+-	const struct dsa_device_ops *ops = skb->dev->dsa_ptr->tag_ops;
+-	int tag_len = ops->needed_headroom;
++	struct dsa_port *cpu_dp;
++	const struct dsa_device_ops *ops;
++	int tag_len;
++
++	if (!skb->dev)
++		return;
++
++	cpu_dp = smp_load_acquire(&skb->dev->dsa_ptr);
++	if (!cpu_dp)
++		return;
++
++	ops = cpu_dp->tag_ops;
++	tag_len = ops->needed_headroom;
+ 
+ 	*offset = tag_len;
+ 	*proto = ((__be16 *)skb->data)[(tag_len / 2) - 1];
+--- a/net/dsa/conduit.c
++++ b/net/dsa/conduit.c
+@@ -421,8 +421,12 @@
+ 	const struct dsa_device_ops *tag_ops = cpu_dp->tag_ops;
+ 	struct dsa_switch *ds = cpu_dp->ds;
+ 	struct device_link *consumer_link;
+-	int mtu, ret;
++	int mtu, orig_mtu, ret;
+ 
++	if (READ_ONCE(dev->dsa_ptr))
++		return -EBUSY;
++
++	orig_mtu = dev->mtu;
+ 	mtu = ETH_DATA_LEN + dsa_tag_protocol_overhead(tag_ops);
+ 
+ 	/* The DSA conduit must use SET_NETDEV_DEV for this to work. */
+@@ -448,9 +452,7 @@
+ 	 * field, make sure that all packets from this point on get
+ 	 * sent to the tag format's receive function.
+ 	 */
+-	wmb();
+-
+-	dev->dsa_ptr = cpu_dp;
++	smp_store_release(&dev->dsa_ptr, cpu_dp);
+ 
+ 	dsa_conduit_set_promiscuity(dev, 1);
+ 
+@@ -468,6 +470,14 @@
+ 	dsa_conduit_ethtool_teardown(dev);
+ out_err_reset_promisc:
+ 	dsa_conduit_set_promiscuity(dev, -1);
++	if (dev->mtu != orig_mtu) {
++		int mtu_err = dev_set_mtu(dev, orig_mtu);
++
++		if (mtu_err)
++			netdev_warn(dev, "failed to restore MTU %d (%d)\n",
++				    orig_mtu, mtu_err);
++	}
++	WRITE_ONCE(dev->dsa_ptr, NULL);
+ 	return ret;
+ }
+ 
+@@ -478,7 +488,7 @@
+ 	dsa_conduit_reset_mtu(dev);
+ 	dsa_conduit_set_promiscuity(dev, -1);
+ 
+-	dev->dsa_ptr = NULL;
++	WRITE_ONCE(dev->dsa_ptr, NULL);
+ 
+ 	/* If we used a tagging format that doesn't have an ethertype
+ 	 * field, make sure that all packets from this point get sent
+--- a/net/dsa/dsa.c
++++ b/net/dsa/dsa.c
+@@ -783,6 +783,12 @@
+ 	return err;
+ }
+ 
++static void dsa_tree_teardown_cpu_conduit(struct dsa_switch_tree *dst, struct dsa_port *dp)
++{
++	dsa_tree_conduit_admin_state_change(dst, dp->conduit, false);
++	dsa_conduit_teardown(dp->conduit);
++}
++
+ static int dsa_tree_setup_conduit(struct dsa_switch_tree *dst)
+ {
+ 	struct dsa_port *cpu_dp;
+@@ -797,7 +803,7 @@
+ 
+ 		err = dsa_conduit_setup(conduit, cpu_dp);
+ 		if (err)
+-			break;
++			goto unwind;
+ 
+ 		/* Replay conduit state event */
+ 		dsa_tree_conduit_admin_state_change(dst, conduit, admin_up);
+@@ -806,7 +812,15 @@
+ 	}
+ 
+ 	rtnl_unlock();
++	return 0;
+ 
++unwind:
++	list_for_each_entry_continue_reverse(cpu_dp, &dst->ports, list)
++		if (dsa_port_is_cpu(cpu_dp))
++			dsa_tree_teardown_cpu_conduit(dst, cpu_dp);
++	rtnl_unlock();
++	/* RX may still be walking the tree through the unpublished pointer. */
++	synchronize_net();
+ 	return err;
+ }
+ 
+@@ -816,19 +830,11 @@
+ 
+ 	rtnl_lock();
+ 
+-	dsa_tree_for_each_cpu_port(cpu_dp, dst) {
+-		struct net_device *conduit = cpu_dp->conduit;
+-
+-		/* Synthesizing an "admin down" state is sufficient for
+-		 * the switches to get a notification if the conduit is
+-		 * currently up and running.
+-		 */
+-		dsa_tree_conduit_admin_state_change(dst, conduit, false);
+-
+-		dsa_conduit_teardown(conduit);
+-	}
++	dsa_tree_for_each_cpu_port(cpu_dp, dst)
++		dsa_tree_teardown_cpu_conduit(dst, cpu_dp);
+ 
+ 	rtnl_unlock();
++	synchronize_net();
+ }
+ 
+ static int dsa_tree_setup_lags(struct dsa_switch_tree *dst)
+--- a/net/dsa/tag.h
++++ b/net/dsa/tag.h
+@@ -32,10 +32,15 @@
+ static inline struct net_device *dsa_conduit_find_user(struct net_device *dev,
+ 						       int device, int port)
+ {
+-	struct dsa_port *cpu_dp = dev->dsa_ptr;
+-	struct dsa_switch_tree *dst = cpu_dp->dst;
++	struct dsa_port *cpu_dp = READ_ONCE(dev->dsa_ptr);
++	struct dsa_switch_tree *dst;
+ 	struct dsa_port *dp;
+ 
++	if (unlikely(!cpu_dp))
++		return NULL;
++
++	dst = cpu_dp->dst;
++
+ 	list_for_each_entry(dp, &dst->ports, list)
+ 		if (dp->ds->index == device && dp->index == port &&
+ 		    dp->type == DSA_PORT_TYPE_USER)
+--- a/net/core/flow_dissector.c
++++ b/net/core/flow_dissector.c
+@@ -1086,12 +1086,14 @@
+ 		if (unlikely(skb->dev && netdev_uses_dsa(skb->dev) &&
+ 			     proto == htons(ETH_P_XDSA))) {
+ 			struct metadata_dst *md_dst = skb_metadata_dst(skb);
++			struct dsa_port *cpu_dp;
+ 			const struct dsa_device_ops *ops;
+ 			int offset = 0;
+ 
+-			ops = skb->dev->dsa_ptr->tag_ops;
++			cpu_dp = smp_load_acquire(&skb->dev->dsa_ptr);
++			ops = cpu_dp ? cpu_dp->tag_ops : NULL;
+ 			/* Only DSA header taggers break flow dissection */
+-			if (ops->needed_headroom &&
++			if (ops && ops->needed_headroom &&
+ 			    (!md_dst || md_dst->type != METADATA_HW_PORT_MUX)) {
+ 				if (ops->flow_dissect)
+ 					ops->flow_dissect(skb, &proto, &offset);
