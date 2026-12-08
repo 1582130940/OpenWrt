@@ -270,6 +270,8 @@
 
 	pinctrl-names = "default";
 	pinctrl-0 = <&pcie2_rst_pins>;
+
+	phys = <&usb1_phy PHY_TYPE_USB3>;
 };
 
 &npu {
