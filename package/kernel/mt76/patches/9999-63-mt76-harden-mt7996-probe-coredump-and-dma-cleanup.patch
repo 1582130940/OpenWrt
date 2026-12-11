@@ -1,0 +1,206 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Thu, 10 Dec 2026 18:30:00 -0800
+Subject: [PATCH] wifi: mt76: mt7996: harden probe cleanup, coredump lifetime, and DMA init
+
+Track partial DMA queue initialization so a failed probe releases the
+page pool and leaves the queue descriptor count cleared. Guard the
+hardware teardown DMA cleanup with the DMA start state and clear the
+initialized state after cleanup.
+
+Publish the MT7996 coredump buffer only after all allocations succeed,
+snapshot the memory-dump option once while building a dump, and unregister
+the pointer under dump_mutex before freeing it. Mark hardware init done
+only after debugfs and coredump registration succeed.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Taiwan Frog <1243888136@QQ.COM>
+---
+--- a/dma.c
++++ b/dma.c
+@@ -944,23 +944,33 @@
+ 
+ 	q->desc = mt76_dma_alloc_coherent(dev, q->ndesc * size,
+ 					  &q->desc_dma, GFP_KERNEL);
+-	if (!q->desc)
++	if (!q->desc) {
++		q->ndesc = 0;
+ 		return -ENOMEM;
++	}
+ 
+ 	mt76_dma_queue_magic_cnt_init(dev, q);
+ 	size = q->ndesc * sizeof(*q->entry);
+ 	q->entry = devm_kzalloc(dev->dev, size, GFP_KERNEL);
+-	if (!q->entry)
++	if (!q->entry) {
++		q->ndesc = 0;
+ 		return -ENOMEM;
++	}
+ 
+ 	ret = mt76_create_page_pool(dev, q);
+-	if (ret)
++	if (ret) {
++		q->ndesc = 0;
+ 		return ret;
++	}
+ 
+ 	mt76_npu_queue_setup(dev, q);
+ 	ret = mt76_wed_dma_setup(dev, q, false);
+-	if (ret)
++	if (ret) {
++		page_pool_destroy(q->page_pool);
++		q->page_pool = NULL;
++		q->ndesc = 0;
+ 		return ret;
++	}
+ 
+ 	if (mtk_wed_device_active(&dev->mmio.wed)) {
+ 		if ((mtk_wed_get_rx_capa(&dev->mmio.wed) && mt76_queue_is_wed_rro(q)) ||
+--- a/mt7996/coredump.c
++++ b/mt7996/coredump.c
+@@ -86,6 +86,8 @@
+ 	struct mt7996_crash_data *crash_data = dev->coredump.crash_data;
+ 
+ 	lockdep_assert_held(&dev->dump_mutex);
++	if (!crash_data)
++		return NULL;
+ 
+ 	if (coredump_memdump &&
+ 	    !mt76_poll_msec(dev, MT_FW_DUMP_STATE, 0x3, 0x2, 500))
+@@ -157,16 +159,21 @@
+ 
+ static struct mt7996_coredump *mt7996_coredump_build(struct mt7996_dev *dev)
+ {
+-	struct mt7996_crash_data *crash_data = dev->coredump.crash_data;
+-	struct mt7996_coredump *dump;
++	struct mt7996_crash_data *crash_data;
++	struct mt7996_coredump *dump = NULL;
+ 	struct mt7996_coredump_mem *dump_mem;
+ 	size_t len, sofar = 0, hdr_len = sizeof(*dump);
+ 	unsigned char *buf;
+-	bool exception;
++	bool exception, memdump;
+ 
+-	len = hdr_len;
++	mutex_lock(&dev->dump_mutex);
++	crash_data = dev->coredump.crash_data;
++	if (!crash_data)
++		goto out;
+ 
+-	if (coredump_memdump && crash_data->memdump_buf_len)
++	len = hdr_len;
++	memdump = READ_ONCE(coredump_memdump) && crash_data->memdump_buf_len;
++	if (memdump)
+ 		len += sizeof(*dump_mem) + crash_data->memdump_buf_len;
+ 
+ 	sofar += hdr_len;
+@@ -176,9 +183,7 @@
+ 	 */
+ 	buf = vzalloc(len);
+ 	if (!buf)
+-		return NULL;
+-
+-	mutex_lock(&dev->dump_mutex);
++		goto out;
+ 
+ 	dump = (struct mt7996_coredump *)(buf);
+ 	dump->len = len;
+@@ -198,13 +203,14 @@
+ 	mt7996_coredump_fw_stack(dev, dump, exception);
+ 
+ 	/* gather memory content */
+-	if (coredump_memdump && crash_data->memdump_buf_len) {
++	if (memdump) {
+ 		dump_mem = (struct mt7996_coredump_mem *)(buf + sofar);
+ 		dump_mem->len = crash_data->memdump_buf_len;
+ 		memcpy(dump_mem->data, crash_data->memdump_buf,
+ 		       crash_data->memdump_buf_len);
+ 	}
+ 
++out:
+ 	mutex_unlock(&dev->dump_mutex);
+ 
+ 	return dump;
+@@ -233,13 +239,11 @@
+ 	if (!crash_data)
+ 		return -ENOMEM;
+ 
+-	dev->coredump.crash_data = crash_data;
+-
+-	if (coredump_memdump) {
++	if (READ_ONCE(coredump_memdump)) {
+ 		crash_data->memdump_buf_len = mt7996_coredump_get_mem_size(dev);
+ 		if (!crash_data->memdump_buf_len)
+ 			/* no memory content */
+-			return 0;
++			goto publish;
+ 
+ 		crash_data->memdump_buf = vzalloc(crash_data->memdump_buf_len);
+ 		if (!crash_data->memdump_buf) {
+@@ -248,18 +252,26 @@
+ 		}
+ 	}
+ 
++publish:
++	mutex_lock(&dev->dump_mutex);
++	dev->coredump.crash_data = crash_data;
++	mutex_unlock(&dev->dump_mutex);
++
+ 	return 0;
+ }
+ 
+ void mt7996_coredump_unregister(struct mt7996_dev *dev)
+ {
+-	if (dev->coredump.crash_data->memdump_buf) {
+-		vfree(dev->coredump.crash_data->memdump_buf);
+-		dev->coredump.crash_data->memdump_buf = NULL;
+-		dev->coredump.crash_data->memdump_buf_len = 0;
+-	}
++	struct mt7996_crash_data *crash_data;
+ 
+-	vfree(dev->coredump.crash_data);
++	mutex_lock(&dev->dump_mutex);
++	crash_data = dev->coredump.crash_data;
+ 	dev->coredump.crash_data = NULL;
+-}
++	mutex_unlock(&dev->dump_mutex);
+ 
++	if (!crash_data)
++		return;
++
++	vfree(crash_data->memdump_buf);
++	vfree(crash_data);
++}
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1484,7 +1484,12 @@
+ 	cancel_work_sync(&dev->cntdwn_work);
+ 	cancel_work_sync(&dev->rdd_resume_work);
+ 	mt7996_tx_token_put(dev);
+-	mt7996_dma_cleanup(dev);
++	if (dev->dma_started ||
++	    test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
++		mt7996_dma_cleanup(dev);
++		dev->dma_started = false;
++		clear_bit(MT76_STATE_INITIALIZED, &dev->mphy.state);
++	}
+ 	if (mt7996_has_hwrro(dev) &&
+ 	    !mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		mt7996_rro_msdu_page_map_free(dev);
+@@ -2065,8 +2070,6 @@
+ 	mt7996_for_each_phy(dev, phy)
+ 		mt7996_thermal_init(phy);
+ 
+-	mt7996_set_hw_init_done(dev, true);
+-
+ 	ret = mt7996_init_debugfs(dev);
+ 	if (ret)
+ 		goto unregister;
+@@ -2075,6 +2078,8 @@
+ 	if (ret)
+ 		goto unregister;
+ 
++	mt7996_set_hw_init_done(dev, true);
++
+ 	return 0;
+ 
+ unregister:
