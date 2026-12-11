@@ -1,0 +1,102 @@
+From: dsanke <dsanke1997@gmail.com>
+Subject: [PATCH] wifi: mt76: validate NPU RX descriptor length and count
+
+The NPU RX ring trusts the descriptor completely: the packet length is
+passed to __skb_put() without a bounds check, and the frame count is
+taken from the completion record as-is. A bogus length overruns the RX
+buffer, and a count larger than the number of queued descriptors leaves
+the ring stuck in the incomplete-chain state with no way to recover.
+
+Check the length against both the DMA mapping and the buffer tailroom,
+cap the count at the number of queued descriptors, and consume such a
+chain without delivering it. Track the drop across polls so a chain split
+by a partial completion is still discarded as a whole. Also recycle the
+buffer when a frame has more fragments than skb_shared_info can hold
+instead of leaking it.
+
+Signed-off-by: dsanke <dsanke1997@gmail.com>
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -263,6 +263,7 @@ struct mt76_queue {
+ 	bool stopped;
+ 	bool blocked;
+ 	bool npu_irq_registered;
++	bool rx_drop;
+ 
+ 	u8 buf_offset;
+ 	u16 flags;
+--- a/npu.c
++++ b/npu.c
+@@ -60,8 +60,9 @@ void mt76_npu_queue_cleanup(struct mt76_
+ 	if (q->rx_head) {
+ 		dev_kfree_skb(q->rx_head);
+ 		q->rx_head = NULL;
+-		q->pending = 0;
+ 	}
++	q->pending = 0;
++	q->rx_drop = false;
+ 	spin_unlock_bh(&q->lock);
+ }
+ 
+@@ -95,13 +96,32 @@ static int mt76_npu_rx_process_entry(str
+ 		if (nframes == q->pending && !nframes) {
+ 			nframes = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK, info);
+ 			nframes = max_t(int, nframes, 1);
++			if (unlikely(nframes > q->queued)) {
++				dev_err_ratelimited(dev->dev,
++						    "NPU RX invalid frame count %d (queued %d)\n",
++						    nframes, q->queued);
++				nframes = q->queued;
++				q->rx_drop = true;
++			}
+ 		}
+ 
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+ 					e->dma_len[0],
+ 					page_pool_get_dma_dir(q->page_pool));
+ 
+-		if (!q->rx_head) {
++		if (unlikely(!len || len > e->dma_len[0] ||
++			     len > SKB_WITH_OVERHEAD(q->buf_size))) {
++			dev_err_ratelimited(dev->dev,
++					    "NPU RX invalid packet length %d\n", len);
++			q->rx_drop = true;
++		}
++
++		if (unlikely(q->rx_drop)) {
++			mt76_put_page_pool_buf(e->buf, false);
++			e->buf = NULL;
++			e->dma_addr[0] = 0;
++			e->dma_len[0] = 0;
++		} else if (!q->rx_head) {
+ 			q->rx_head = napi_build_skb(e->buf, q->buf_size);
+ 			if (!q->rx_head)
+ 				return -ENOMEM;
+@@ -118,12 +138,26 @@ static int mt76_npu_rx_process_entry(str
+ 				skb_add_rx_frag(q->rx_head, nr_frags, page,
+ 						e->buf - page_address(page),
+ 						len, q->buf_size);
++			else
++				mt76_put_page_pool_buf(e->buf, false);
+ 		}
+ 
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+ 	} while (--nframes > 0);
+ 
++	if (unlikely(q->rx_drop)) {
++		/* A corrupted chain must be consumed without delivering it. */
++		dev_kfree_skb(q->rx_head);
++		q->rx_head = NULL;
++		q->pending = 0;
++		q->rx_drop = false;
++
++		Q_WRITE(q, dma_idx, q->tail);
++
++		return 0;
++	}
++
+ 	dev->drv->rx_skb(dev, qid, q->rx_head, &info);
+ 	mt76_rx_poll_complete(dev, qid, napi);
+ 	q->rx_head = NULL;
