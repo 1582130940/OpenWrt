@@ -1,0 +1,74 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Thu, 10 Dec 2026 18:00:00 -0800
+Subject: [PATCH] wifi: mt76: harden MCU response timeout and event handling
+
+Sample jiffies once when computing the remaining MCU response timeout so
+the expiry check and the wait duration cannot disagree across a tick.
+
+PKT_TYPE_RX_FW_MONITOR passes skb->data with total skb->len to a linear
+memcpy() in mt7996_debugfs_rx_fw_monitor(). Similarly,
+mt7996_mcu_rx_event() checks only total skb->len against
+offsetofend(struct mt7996_mcu_rxd, ext_eid) before casting skb->data,
+leaving fragmented MCU events unsafe for downstream full-RXD pulls and
+record-array parsing while still needing to accept 41-byte
+PATCH_SEM_CONTROL responses.
+
+Gate PKT_TYPE_RX_FW_MONITOR on dev->relay_fwlog && !skb_linearize(skb),
+and linearize MCU event skbs before deriving rxd in
+mt7996_mcu_rx_event().
+
+Fixes: 98686cd21624 ("wifi: mt76: mt7996: add driver for MediaTek Wi-Fi 7 (802.11be) devices")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Taiwan Frog <1243888136@QQ.COM>
+---
+--- a/mcu.c
++++ b/mcu.c
+@@ -32,12 +32,13 @@
+ struct sk_buff *mt76_mcu_get_response(struct mt76_dev *dev,
+ 				      unsigned long expires)
+ {
++	unsigned long now = jiffies;
+ 	unsigned long timeout;
+ 
+-	if (!time_is_after_jiffies(expires))
++	if (!time_before(now, expires))
+ 		return NULL;
+ 
+-	timeout = expires - jiffies;
++	timeout = expires - now;
+ 	wait_event_timeout(dev->mcu.wait,
+ 			   (!skb_queue_empty(&dev->mcu.res_q) ||
+ 			    test_bit(MT76_MCU_RESET, &dev->phy.state)),
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1990,7 +1990,8 @@
+ 		dev_kfree_skb(skb);
+ 		break;
+ 	case PKT_TYPE_RX_FW_MONITOR:
+-		mt7996_debugfs_rx_fw_monitor(dev, skb->data, skb->len);
++		if (dev->relay_fwlog && !skb_linearize(skb))
++			mt7996_debugfs_rx_fw_monitor(dev, skb->data, skb->len);
+ 		dev_kfree_skb(skb);
+ 		break;
+ 	case PKT_TYPE_NORMAL:
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -2520,13 +2520,16 @@
+ 
+ void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ {
+-	struct mt7996_mcu_rxd *rxd = (struct mt7996_mcu_rxd *)skb->data;
++	struct mt7996_mcu_rxd *rxd;
+ 
+-	if (skb->len < offsetofend(struct mt7996_mcu_rxd, ext_eid)) {
++	if (skb->len < offsetofend(struct mt7996_mcu_rxd, ext_eid) ||
++	    skb_linearize(skb)) {
+ 		dev_kfree_skb(skb);
+ 		return;
+ 	}
+ 
++	rxd = (struct mt7996_mcu_rxd *)skb->data;
++
+ 	/* the answer to an EPCS command carries the unsolicited mark */
+ 	if ((rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) &&
+ 	    !(rxd->eid == MCU_UNI_EVENT_EPCS && rxd->seq)) {
