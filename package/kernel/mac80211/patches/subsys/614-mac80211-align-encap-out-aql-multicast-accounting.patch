@@ -1,0 +1,28 @@
+From: Fall Fall <fallfx@outlook.com>
+Date: Sat, 12 Dec 2026 19:38:31 +0800
+Subject: [PATCH] wifi: mac80211: align encap_out AQL multicast accounting
+
+The broadcast AQL support in ieee80211_tx_dequeue() marks a frame as
+multicast from tx.sta and updates the pending airtime of txq->ac without
+aligning skb->queue_mapping to that AC. On the encapsulated output path
+tx.sta and txq->sta can differ, and completion then accounts the airtime
+against the wrong queue, underflowing the AC 0 pending counter.
+
+Use txq->sta for info->tx_time_mc and set the skb queue mapping to txq->ac
+before updating the pending airtime.
+
+Fixes: 09c6284b21f2 ("mac80211: add AQL support for broadcast packets")
+Signed-off-by: Fall Fall <fallfx@outlook.com>
+---
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4309,7 +4309,8 @@
+ 			return skb;
+ 
+ 		airtime = ieee80211_info_set_tx_time_est(info, airtime);
+-		info->tx_time_mc = !tx.sta;
++		info->tx_time_mc = !txq->sta;
++		skb_set_queue_mapping(skb, txq->ac);
+ 		ieee80211_sta_update_pending_airtime(local, tx.sta, txq->ac,
+ 						     airtime, false,
+ 						     info->tx_time_mc);
