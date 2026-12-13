@@ -47,6 +47,28 @@ function sae_password_option(config) {
 	return false;
 }
 
+function raw_inband_discovery_option(config, dev_config) {
+	for (let list in [ config.hostapd_bss_options, dev_config.hostapd_options ])
+		for (let option in list)
+			if (wildcard(option, 'unsol_bcast_probe_resp_interval=*') ||
+			    wildcard(option, 'fils_discovery_max_interval=*'))
+				return true;
+
+	return false;
+}
+
+function iface_inband_discovery(config, dev_config, phy_features) {
+	if (dev_config.band != '6g' || !phy_features.unsol_bcast_probe_resp)
+		return;
+
+	if (!config.ignore_broadcast_ssid && !(dev_config.mbssid && config.idx) &&
+	    !raw_inband_discovery_option(config, dev_config))
+		set_default(config, 'unsol_bcast_probe_resp_interval', 20);
+
+	if (config.unsol_bcast_probe_resp_interval && config.unsol_bcast_probe_resp_interval > 0)
+		append_vars(config, [ 'unsol_bcast_probe_resp_interval' ]);
+}
+
 /* SAE needs a passphrase or sae_password entries: a 64 hex digit key is a
  * raw PSK */
 function sae_password_available(config) {
@@ -933,6 +955,8 @@ export function generate(interface, data, config, vlans, stas, phy_features) {
 	iface_wps(config, data.config.band);
 
 	iface_rrm(config);
+
+	iface_inband_discovery(config, data.config, phy_features);
 
 	iface_ftm(config, phy_features);
 

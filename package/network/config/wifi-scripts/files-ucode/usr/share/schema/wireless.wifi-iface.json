@@ -1190,6 +1190,12 @@
 			"type": "boolean",
 			"default": false
 		},
+		"unsol_bcast_probe_resp_interval": {
+			"description": "Unsolicited broadcast Probe Response transmission interval in TUs for 6 GHz in-band discovery (0 disables, 1..20 enables)",
+			"type": "number",
+			"minimum": 0,
+			"maximum": 20
+		},
 		"uuid": {
 			"description": "Device UUID used by WPS",
 			"type": "string"

@@ -12,6 +12,7 @@ import * as ap from 'wifi.ap';
 import * as fs from 'fs';
 
 const NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER = 32;
+const NL80211_EXT_FEATURE_UNSOL_BCAST_PROBE_RESP = 53;
 const NL80211_EXT_FEATURE_RADAR_BACKGROUND = 60;
 
 let phy_features = {};
@@ -498,6 +499,7 @@ function device_capabilities(config) {
 	}
 
 	phy_features.ftm_responder = wiphy_ext_feature(phy, NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER);
+	phy_features.unsol_bcast_probe_resp = wiphy_ext_feature(phy, NL80211_EXT_FEATURE_UNSOL_BCAST_PROBE_RESP);
 	phy_features.radar_background = wiphy_ext_feature(phy, NL80211_EXT_FEATURE_RADAR_BACKGROUND);
 	phy_features.cipher_gcmp256 = iface.phy_cipher_gcmp256(phy);
 }

@@ -405,6 +405,7 @@ hostapd_common_add_bss_config() {
 
 	config_add_boolean fils
 	config_add_string fils_dhcp
+	config_add_int unsol_bcast_probe_resp_interval
 
 	config_add_boolean dpp
 	config_add_string dpp_connector dpp_csign dpp_netaccesskey
@@ -1218,6 +1219,11 @@ hostapd_set_bss_options() {
 		[ -n "$dpp_csign" ] && append bss_conf "dpp_csign=$dpp_csign" "$N"
 		[ -n "$dpp_netaccesskey" ] && append bss_conf "dpp_netaccesskey=$dpp_netaccesskey" "$N"
 	}
+
+	local unsol_bcast_probe_resp_interval
+	json_get_vars unsol_bcast_probe_resp_interval
+	[ "$band" = "6g" ] && [ -n "$unsol_bcast_probe_resp_interval" ] && [ "$unsol_bcast_probe_resp_interval" -gt 0 ] && \
+		append bss_conf "unsol_bcast_probe_resp_interval=$unsol_bcast_probe_resp_interval" "$N"
 
 	json_get_values opts hostapd_bss_options
 	for val in $opts; do
