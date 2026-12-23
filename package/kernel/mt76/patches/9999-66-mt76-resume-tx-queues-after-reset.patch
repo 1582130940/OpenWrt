@@ -1,0 +1,73 @@
+From: vhu231 <bocchi@ukr.net>
+Date: Wed, 23 Dec 2026 16:37:24 +0800
+Subject: [PATCH] wifi: mt76: resume TX queues after reset
+
+ieee80211_next_txq() takes a TXQ off the active list, then
+mt76_txq_schedule_list() drops it when MT76_RESET is set. Nothing schedules
+it again after an L1 recovery until another frame arrives, which can stall a
+flow in the host.
+
+A full reset removes the wcids as well, so the worker drops the stations'
+TXQs until mac80211 restores them.
+
+Return the TXQ when MT76_RESET skips it, and put the station and interface
+TXQs of each radio back from reconfig_complete, reusing
+mt76_txq_return_all(), which is now exported for the drivers. Schedule the
+TX worker after the full reset so the returned queues are serviced.
+
+Co-authored-by: Fall Fall <fallfx@outlook.com>
+Signed-off-by: vhu231 <bocchi@ukr.net>
+---
+--- a/tx.c
++++ b/tx.c
+@@ -687,7 +687,14 @@
+ 			continue;
+ 
+ 		phy = wcid_phy;
+-		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
++		if (test_bit(MT76_RESET, &phy->state)) {
++			/* A TXQ taken off the active list has to go back, or nothing
++			 * schedules it again after the reset.
++			 */
++			ieee80211_return_txq(phy->hw, txq, false);
++			continue;
++		}
++		if (phy->offchannel)
+ 			continue;
+ 
+ 		q = phy->q_tx[qid];
+@@ -789,6 +796,7 @@
+ 						   IEEE80211_IFACE_ITER_NORMAL,
+ 						   mt76_txq_return_vif, phy);
+ }
++EXPORT_SYMBOL_GPL(mt76_txq_return_all);
+ 
+ static bool
+ mt76_tx_ps_bufferable(struct sk_buff *skb)
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -2137,6 +2137,8 @@
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 
+ 	ieee80211_wake_queues(hw);
++	mt76_txq_return_all(phy->mt76);
++	mt76_worker_schedule(&phy->mt76->dev->tx_worker);
+ 	ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+ 				     MT7915_WATCHDOG_TIME);
+ }
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -5060,9 +5060,12 @@
+ 	struct mt7996_phy *phy;
+ 
+ 	ieee80211_wake_queues(hw);
+-	mt7996_for_each_phy(dev, phy)
++	mt7996_for_each_phy(dev, phy) {
++		mt76_txq_return_all(phy->mt76);
+ 		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+ 					     MT7996_WATCHDOG_TIME);
++	}
++	mt76_worker_schedule(&dev->mt76.tx_worker);
+ 
+ 	if (reconfig_type == IEEE80211_RECONFIG_TYPE_RESTART)
+ 		queue_work(system_highpri_wq, &dev->reconf_work);
