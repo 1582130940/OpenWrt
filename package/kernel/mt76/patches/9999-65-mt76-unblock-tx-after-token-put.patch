@@ -1,0 +1,38 @@
+From: coolsnowwolf <coolsnowwolf@gmail.com>
+Date: Wed, 23 Dec 2026 18:46:14 +0800
+Subject: [PATCH] wifi: mt76: unblock TX after clearing the token pool
+
+mt7996_tx_token_put() and mt76_connac2_tx_token_put() clear the whole
+token IDR and reset token_count, but leave the software TX queues blocked
+if the token pool was full when reset or teardown ran. No token remains
+whose release could clear tx_blocked, so every q_tx[0] queue stays blocked
+for good and traffic stops.
+
+Clear tx_blocked while the token lock is held after both helpers have
+drained the pool. The mt7996 helper serves MT7996, and the connac helper
+is shared by the mt7915 and mt7921 drivers.
+
+Signed-off-by: coolsnowwolf <coolsnowwolf@gmail.com>
+---
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1375,6 +1375,8 @@
+ 		mt76_connac2_txwi_free(dev, txwi, NULL, NULL);
+ 		dev->token_count--;
+ 	}
++	/* No token is left whose release could unblock TX. */
++	__mt76_set_tx_blocked(dev, false);
+ 	spin_unlock_bh(&dev->token_lock);
+ 	idr_destroy(&dev->token);
+ 
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2612,6 +2612,8 @@
+ 		mt7996_txwi_free(dev, txwi, NULL, NULL, NULL);
+ 		dev->mt76.token_count--;
+ 	}
++	/* No token is left whose release could unblock TX. */
++	__mt76_set_tx_blocked(&dev->mt76, false);
+ 	spin_unlock_bh(&dev->mt76.token_lock);
+ 	idr_destroy(&dev->mt76.token);
+ 
