@@ -1,0 +1,25 @@
+From: Taiwan Frog <1243888136@QQ.COM>
+Date: Thu, 24 Dec 2026 09:33:15 +0900
+Subject: [PATCH] net: airoha: ppe: do not report slot 0 stats for L2 templates
+
+L2 flower entries are templates: subflows own the hardware slots and
+report the last-used timestamp. The template's hash field is zeroed,
+so flow stats can mistake slot 0 for a slot owned by the template.
+
+Initialize the template to the same unbound sentinel used by L4 flows
+before the first bind so the stats and last-used paths do not look up
+slot 0 for an unbound template.
+
+Signed-off-by: Taiwan Frog <1243888136@QQ.COM>
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -2086,6 +2086,8 @@
+ 	struct airoha_flow_table_entry *prev;
+ 
+ 	e->type = FLOW_TYPE_L2;
++	/* Only subflows own a hardware slot. */
++	e->hash = 0xffff;
+ 	prev = rhashtable_lookup_get_insert_fast(&ppe->l2_flows, &e->l2_node,
+ 						 airoha_l2_flow_table_params);
+ 	if (!prev)
