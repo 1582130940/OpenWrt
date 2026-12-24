@@ -1,0 +1,26 @@
+From: Taiwan Frog <1243888136@QQ.COM>
+Date: Thu, 24 Dec 2026 13:05:24 +0900
+Subject: [PATCH] wifi: mt76: mt7996: initialize station link before RCU publish
+
+A newly prepared station link is published to asynchronous readers
+through two RCU pointers. Initialize the WCID state before publishing
+either pointer, preserving the existing publication order and all
+resource allocation, old-link and failure paths.
+
+Signed-off-by: Taiwan Frog <1243888136@QQ.COM>
+---
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1999,11 +1999,11 @@
+ 	ewma_signal_init(&msta_link->wcid.rssi);
+ 	msta_link->airtime_tx = 0;
+ 	msta_link->airtime_rx = 0;
++	mt76_wcid_init(&msta_link->wcid, phy->mt76->band_idx);
+ 
+ 	rcu_assign_pointer(msta->link[link_id], msta_link);
+ 
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &msta_link->wcid);
+-	mt76_wcid_init(&msta_link->wcid, phy->mt76->band_idx);
+ 	mt7996_mac_sta_ps_update(dev, msta);
+ 
+ 	return 0;
