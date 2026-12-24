@@ -1,0 +1,61 @@
+From: Taiwan Frog <1243888136@QQ.COM>
+Date: Thu, 24 Dec 2026 10:51:38 +0900
+Subject: [PATCH] net: airoha: return DSA tag header CoW errors from the TX path
+
+When the MTK DSA tag conversion cannot make the skb head writable,
+skb_cow_head() fails but the helper returned 0, turning a hard failure
+into an untagged packet. Propagate the negative error from
+airoha_get_dsa_tag() and let airoha_dev_xmit() drop the skb through
+the existing error path instead of building a transmit descriptor.
+
+Signed-off-by: Taiwan Frog <1243888136@QQ.COM>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3119,12 +3119,13 @@
+ 	return queue < netdev->num_tx_queues ? queue : 0;
+ }
+ 
+-static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
++static int airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+ {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	struct ethhdr *ehdr;
+ 	u8 xmit_tpid;
+ 	u16 tag;
++	int err;
+ 
+ 	if (!netdev_uses_dsa(dev))
+ 		return 0;
+@@ -3132,8 +3133,9 @@
+ 	if (dev->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_MTK)
+ 		return 0;
+ 
+-	if (skb_cow_head(skb, 0))
+-		return 0;
++	err = skb_cow_head(skb, 0);
++	if (err)
++		return err;
+ 
+ 	ehdr = (struct ethhdr *)skb->data;
+ 	tag = be16_to_cpu(ehdr->h_proto);
+@@ -3329,14 +3331,17 @@
+ 	bool soe_decrypt_skb = false;
+ 	LIST_HEAD(tx_list);
+ 	dma_addr_t addr;
+-	int i = 0, qid;
++	int i = 0, qid, ret;
+ 	u16 index;
+ 	u8 fport;
+ 
+ 	rcu_read_lock();
+ 	qdma = rcu_dereference(dev->qdma);
+ 	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
+-	tag = airoha_get_dsa_tag(skb, netdev);
++	ret = airoha_get_dsa_tag(skb, netdev);
++	if (ret < 0)
++		goto error;
++	tag = ret;
+ 
+ 	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+ 			  qid / AIROHA_NUM_QOS_QUEUES) |
