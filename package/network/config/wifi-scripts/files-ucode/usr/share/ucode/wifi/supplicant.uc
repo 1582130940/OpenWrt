@@ -369,6 +369,9 @@ export function generate(config_list, data, interface) {
 	if (interface.config.wds)
 		config.bridge = interface.bridge;
 
+	if (data.config.radio_txpower != null)
+		config.txpower = data.config.radio_txpower;
+
 	push(config_list, config);
 
 	return config;

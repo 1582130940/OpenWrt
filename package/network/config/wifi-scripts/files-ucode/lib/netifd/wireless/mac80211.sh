@@ -96,6 +96,15 @@ function setup_phy(phy, config, data) {
 		rxantenna: config.rxantenna
 	});
 
+	/*
+	 * "iw phy set txpower" sets every interface of the wiphy. A radio that
+	 * shares it with others passes the limit (dBm, -1: auto) on to whatever
+	 * creates its interfaces.
+	 */
+	let shared_phy = phy_suffix(config.radio, ".") != "";
+	if (shared_phy)
+		config.radio_txpower = int(config.txpower ?? -1);
+
 	if (config.txpower != null)
 		config.txpower = 'fixed ' + config.txpower + '00';
 	else
@@ -107,7 +116,8 @@ function setup_phy(phy, config, data) {
 		system(`iw phy ${phy} set antenna ${config.txantenna} ${config.rxantenna} >/dev/null 2>&1`);
 	}
 	system(`iw phy ${phy} set distance ${config.distance} >/dev/null 2>&1`);
-	system(`iw phy ${phy} set txpower ${config.txpower}`);
+	if (!shared_phy)
+		system(`iw phy ${phy} set txpower ${config.txpower}`);
 
 	if (config.frag)
 		system(`iw phy ${phy} set frag ${config.frag}`);
@@ -278,6 +288,7 @@ function setup() {
 		if (!v.config.default_macaddr)
 			config.macaddr = v.config.macaddr;
 
+		config_add(config, "txpower", data.config.radio_txpower);
 		config_add(config, "freq", data.config.frequency);
 		config_add(config, "htmode", iw_htmode(data.config));
 		if (mode != "monitor") {

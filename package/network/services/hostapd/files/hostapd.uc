@@ -1,7 +1,7 @@
 let libubus = require("ubus");
 import * as uloop from "uloop";
 import { open, readfile, access } from "fs";
-import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_up, macaddr_keep, macaddr_sync, macaddr_sync_defer, macaddr_sync_entry, macaddr_release_defer, macaddr_mbssid, mld_prev_match } from "common";
+import { wdev_remove, is_equal, vlist_new, phy_is_fullmac, phy_open, wdev_set_radio_mask, wdev_set_txpower, txpower_min, wdev_set_up, macaddr_keep, macaddr_sync, macaddr_sync_defer, macaddr_sync_entry, macaddr_release_defer, macaddr_mbssid, mld_prev_match } from "common";
 
 let ubus = libubus.connect(null, 60);
 
@@ -76,6 +76,24 @@ function iface_remove(cfg)
 	for (let bss in cfg.bss)
 		if (!bss.mld_ap)
 			wdev_remove(bss.ifname);
+}
+
+function bss_txpower(name)
+{
+	let txpower;
+
+	/* only an MLD is in the config of more than one radio */
+	for (let phy, config in hostapd.data.config)
+		for (let bss in config?.bss ?? [])
+			if (bss.ifname == name)
+				txpower = txpower_min(txpower, config.txpower);
+
+	return txpower;
+}
+
+function bss_set_txpower(name)
+{
+	wdev_set_txpower(name, bss_txpower(name));
 }
 
 function iface_gen_config(config, start_disabled)
@@ -404,6 +422,7 @@ function __iface_pending_next(pending, state, ret, data)
 				mode: "ap",
 				macaddr: bss.bssid,
 				radio: phydev.radio,
+				txpower: config.txpower,
 			});
 			if (err) {
 				hostapd.printf(`Failed to create ${bss.ifname} on phy ${phy}: ${err}`);
@@ -1734,6 +1753,7 @@ function bss_check_mld(phydev, iface_name, bss)
 		mode: "ap",
 		macaddr: mld_data.macaddr,
 		radio_mask: mld_data.radio_mask,
+		txpower: bss_txpower(bss.ifname),
 	});
 	if (err) {
 		hostapd.printf(`Failed to create MLD ${bss.ifname} on phy ${phydev.name}: ${err}`);
@@ -2017,6 +2037,8 @@ function iface_set_config(name, config)
 	try {
 		let ret = iface_reload_config(name, phydev, config, old_config);
 		if (ret) {
+			for (let bss in config.bss)
+				bss_set_txpower(bss.ifname);
 			hostapd.printf(`Reloaded settings for phy ${name}`);
 			return 0;
 		}
@@ -2092,6 +2114,12 @@ function iface_load_config(phy, radio, filename)
 
 		if (val[0] == "#channel_follow") {
 			config.radio.channel_follow = int(val[1]) == 1;
+			continue;
+		}
+
+		/* not part of the radio data: a change does not need a restart */
+		if (val[0] == "#txpower") {
+			config.txpower = int(val[1]);
 			continue;
 		}
 
@@ -3002,6 +3030,9 @@ return {
 
 		if (phy.radio_idx != null && phy.radio_idx >= 0)
 			wdev_set_radio_mask(name, 1 << phy.radio_idx);
+
+		/* every BSS passes here before it beacons, also OWE transition */
+		bss_set_txpower(name);
 	},
 	bss_add: function(phy, name, obj) {
 		bss_event("add", name);

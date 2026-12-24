@@ -1,7 +1,7 @@
 let libubus = require("ubus");
 import * as uloop from "uloop";
 import { open, readfile } from "fs";
-import { wdev_create, wdev_set_mesh_params, wdev_remove, is_equal, wdev_set_up, vlist_new, phy_open, macaddr_keep, macaddr_sync_defer, macaddr_sync_entry, mld_prev_match } from "common";
+import { wdev_create, wdev_set_mesh_params, wdev_set_txpower, txpower_min, wdev_remove, is_equal, wdev_config_equal, wdev_set_up, vlist_new, phy_open, macaddr_keep, macaddr_sync_defer, macaddr_sync_entry, mld_prev_match } from "common";
 
 let ubus = libubus.connect();
 
@@ -153,16 +153,20 @@ function iface_cb(new_if, old_if)
 	if (old_if && new_if)
 		new_if.macaddr = old_if.macaddr;
 
-	if (old_if && new_if && is_equal(old_if.config, new_if.config)) {
+	if (old_if && new_if && wdev_config_equal(old_if.config, new_if.config)) {
 		new_if.running = old_if.running;
+		if (new_if.running)
+			wdev_set_txpower(new_if.config.iface, new_if.config.txpower);
 		return;
 	}
 
 	if (old_if?.running && new_if && new_if.config.mode == "sta" &&
-	    config_equal_except(old_if.config, new_if.config, [ "config_data" ]) &&
+	    config_equal_except(old_if.config, new_if.config,
+				[ "config_data", "txpower" ]) &&
 	    iface_network_apply(old_if.config.iface, old_if.config.config_data,
 				new_if.config.config_data)) {
 		new_if.running = true;
+		wdev_set_txpower(new_if.config.iface, new_if.config.txpower);
 		return;
 	}
 
@@ -313,6 +317,21 @@ function mld_radio_index(data, freq)
 			return i;
 }
 
+function mld_txpower(data)
+{
+	let txpower;
+
+	for (let config in data.phy_config)
+		txpower = txpower_min(txpower, config?.txpower);
+
+	return txpower;
+}
+
+function mld_set_txpower(data)
+{
+	wdev_set_txpower(data.name, mld_txpower(data));
+}
+
 function mld_add(data, phy_list)
 {
 	let name = data.name;
@@ -352,6 +371,7 @@ function mld_add(data, phy_list)
 
 	let first_config = data.phy_config[radio];
 
+	mld_set_txpower(data);
 	ret = wdev_set_up(name, true);
 	if (ret) {
 		wpas.printf(`Failed to bring up device ${name}: ${ret}`);
@@ -532,6 +552,8 @@ function mld_update_phy(phy, ifaces) {
 
 		mld_set_iface_config(name, data, phy, ifaces[name]);
 		mld_update_iface(name, data);
+		if (data.radio_mask_up)
+			mld_set_txpower(data);
 	}
 }
 
@@ -1469,6 +1491,11 @@ return {
 
 			if (state != "COMPLETED")
 				return;
+
+			/* the links of an MLO connection start without the limit */
+			let mld = wpas.data.mld[ifname];
+			if (mld)
+				mld_set_txpower(mld);
 
 			let phy = wpas.data.iface_phy[ifname];
 			if (!phy)

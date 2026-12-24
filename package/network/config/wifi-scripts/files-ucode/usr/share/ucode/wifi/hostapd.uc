@@ -595,6 +595,7 @@ export function setup(data) {
 		append('\n#frequency', data.config.frequency);
 	if (data.channel_follow)
 		append('\n#channel_follow', 1);
+	append('\n#txpower', data.config.radio_txpower);
 
 	let has_ap;
 	for (let k, interface in data.interfaces) {

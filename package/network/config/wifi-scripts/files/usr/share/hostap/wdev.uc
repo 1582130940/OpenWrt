@@ -1,6 +1,6 @@
 #!/usr/bin/env ucode
 'use strict';
-import { vlist_new, is_equal, wdev_set_mesh_params, wdev_remove, wdev_set_up, phy_open, macaddr_keep, macaddr_sync } from "/usr/share/hostap/common.uc";
+import { vlist_new, wdev_config_equal, wdev_set_mesh_params, wdev_set_txpower, wdev_remove, wdev_set_up, phy_open, macaddr_keep, macaddr_sync } from "/usr/share/hostap/common.uc";
 import { readfile, writefile, basename, readlink, glob } from "fs";
 let libubus = require("ubus");
 
@@ -111,8 +111,10 @@ function iface_start(wdev)
 
 function iface_cb(new_if, old_if)
 {
-	if (old_if && new_if && is_equal(old_if, new_if))
+	if (old_if && new_if && wdev_config_equal(old_if, new_if)) {
+		wdev_set_txpower(new_if.ifname, new_if.txpower);
 		return;
+	}
 
 	if (old_if)
 		iface_stop(old_if);
