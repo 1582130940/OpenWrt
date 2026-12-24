@@ -1,0 +1,64 @@
+From: Taiwan Frog <1243888136@QQ.COM>
+Date: Thu, 24 Dec 2026 10:52:28 +0900
+Subject: [PATCH] wifi: mt76: unwind registered hardware on TX worker setup failure
+
+When mt76_worker_setup() fails after ieee80211_register_hw(), preserve
+the original error and run the normal unregister cleanup sequence by
+factoring it into a shared helper. Successful registration is unchanged.
+
+Signed-off-by: Taiwan Frog <1243888136@QQ.COM>
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -812,6 +812,18 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_alloc_device);
+ 
++static void mt76_unregister_hw(struct mt76_dev *dev)
++{
++	struct ieee80211_hw *hw = dev->hw;
++
++	if (IS_ENABLED(CONFIG_MT76_LEDS))
++		mt76_led_cleanup(&dev->phy);
++	mt76_tx_status_check(dev, true);
++	mt76_wcid_cleanup(dev, &dev->global_wcid);
++	ieee80211_unregister_hw(hw);
++	mt76_rx_amsdu_flush(dev, NULL);
++}
++
+ int mt76_register_device(struct mt76_dev *dev, bool vht,
+ 			 struct ieee80211_rate *rates, int n_rates)
+ {
+@@ -867,7 +879,12 @@
+ 		return ret;
+ 	}
+ 
+-	WARN_ON(mt76_worker_setup(hw, &dev->tx_worker, NULL, "tx"));
++	ret = mt76_worker_setup(hw, &dev->tx_worker, NULL, "tx");
++	if (ret) {
++		mt76_unregister_hw(dev);
++		return ret;
++	}
++
+ 	set_bit(MT76_STATE_REGISTERED, &phy->state);
+ 	sched_set_fifo_low(dev->tx_worker.task);
+ 
+@@ -877,17 +894,10 @@
+ 
+ void mt76_unregister_device(struct mt76_dev *dev)
+ {
+-	struct ieee80211_hw *hw = dev->hw;
+-
+ 	if (!test_bit(MT76_STATE_REGISTERED, &dev->phy.state))
+ 		return;
+ 
+-	if (IS_ENABLED(CONFIG_MT76_LEDS))
+-		mt76_led_cleanup(&dev->phy);
+-	mt76_tx_status_check(dev, true);
+-	mt76_wcid_cleanup(dev, &dev->global_wcid);
+-	ieee80211_unregister_hw(hw);
+-	mt76_rx_amsdu_flush(dev, NULL);
++	mt76_unregister_hw(dev);
+ }
+ EXPORT_SYMBOL_GPL(mt76_unregister_device);
+ 
