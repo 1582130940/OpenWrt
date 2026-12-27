@@ -1,0 +1,83 @@
+From: naoki66 <naoki66@qq.com>
+Date: Fri, 06 Nov 2026 12:00:00 +0800
+Subject: [PATCH] net: pcs: airoha: program USXGMII rate adaptation before link
+
+The USXGMII rate adapter is programmed from airoha_pcs_link_up(), which
+phylink calls only after pcs_get_state() has already reported the link.
+On a renegotiated link the PCS therefore publishes carrier while the
+rate adapter still runs at the previous speed, so the frames arriving in
+that window are dropped. This is visible as a short burst of packet loss
+right after the copper side finishes auto-negotiation, for example a
+DHCP DISCOVER that never reaches the server at 5G speed.
+
+Call the shared USXGMII speed helper from
+airoha_pcs_get_state_usxgmii() as soon as the in-band word reports a new
+speed, before phylink publishes the link. Keep the unconditional
+programming in airoha_pcs_link_up() so a reconfiguration or reset is
+still covered, and cache the programmed speed to avoid rewriting the
+registers on every poll.
+
+Signed-off-by: naoki66 <naoki66@qq.com>
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -398,6 +398,9 @@ static void airoha_pcs_get_state_hsgmii(struct airoha_pcs_priv *priv, int index,
+ 	state->duplex = DUPLEX_FULL;
+ }
+ 
++static int airoha_pcs_set_usxgmii_speed(struct airoha_pcs_maps *maps,
++					int speed);
++
+ static void airoha_pcs_get_state_usxgmii(struct airoha_pcs_priv *priv, int index,
+ 					 struct phylink_link_state *state)
+ {
+@@ -439,6 +442,17 @@ static void airoha_pcs_get_state_usxgmii(struct airoha_pcs_priv *priv, int index
+ 	state->an_complete = !!(an_done & AIROHA_PCS_USXGMII_PCS_AN_COMPLETE);
+ 
+ 	phylink_decode_usxgmii_word(state, lpa);
++
++	/* The in-band word only reports the negotiated speed once the MAC PCS
++	 * has locked, but the rate adapter has to run at that speed for RX and
++	 * TX to work. Program it here, before phylink publishes the link, so
++	 * the frames arriving after an AN restart are not dropped by an
++	 * adapter that still runs at the previous speed.
++	 */
++	if (state->link && state->speed != SPEED_UNKNOWN &&
++	    priv->usxgmii_rate_adapt_speed[index] != state->speed &&
++	    !airoha_pcs_set_usxgmii_speed(maps, state->speed))
++		priv->usxgmii_rate_adapt_speed[index] = state->speed;
+ 	return;
+ 
+ error:
+@@ -1034,6 +1048,10 @@ static void airoha_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 				     "unsupported %s speed %d\n",
+ 				     phy_modes(interface), speed);
+ 
++	if (!ret && (interface == PHY_INTERFACE_MODE_USXGMII ||
++		     interface == PHY_INTERFACE_MODE_10GBASER))
++		priv->usxgmii_rate_adapt_speed[port->index] = speed;
++
+ 	if (data->link_up)
+ 		data->link_up(priv, port->index);
+ 
+@@ -1409,6 +1427,9 @@ static int airoha_pcs_probe(struct platform_device *pdev)
+ 	priv->dev = dev;
+ 	priv->data = data;
+ 
++	for (index = 0; index < ARRAY_SIZE(priv->usxgmii_rate_adapt_speed); index++)
++		priv->usxgmii_rate_adapt_speed[index] = SPEED_UNKNOWN;
++
+ 	if (data->port_type == AIROHA_PCS_USB ||
+ 	    device_is_compatible(dev, "airoha,an7583-pcs-pcie")) {
+ 		struct phy *phy;
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1653,6 +1653,9 @@ struct airoha_pcs_priv {
+ 	struct regmap *pcs_ana;
+ 	struct regmap_field **pcs_ana_fields[2];
+ 
++	/* USXGMII rate adaptation currently programmed, per PCS instance. */
++	int usxgmii_rate_adapt_speed[2];
++
+ 	struct reset_control *xfi_rst;
+ 	struct reset_control_bulk_data rsts[AIROHA_PCS_MAX_NUM_RSTS];
