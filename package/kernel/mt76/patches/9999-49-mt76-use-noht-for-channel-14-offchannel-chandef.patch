@@ -1,0 +1,25 @@
+From: chelly <z54_007@163.com>
+Subject: [PATCH] wifi: mt76: use a NO_HT chandef for channel 14 offchannel
+
+Channel 14 only allows 802.11b rates, so build the offchannel chandef
+with NL80211_CHAN_NO_HT for channel 14 and any channel marked NO_OFDM
+instead of the default HT20 chandef.
+
+Signed-off-by: chelly <z54_007@163.com>
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -2116,7 +2116,12 @@ static inline bool
+ mt76_offchannel_chandef(struct mt76_phy *phy, struct ieee80211_channel *chan,
+ 			struct cfg80211_chan_def *chandef)
+ {
+-	cfg80211_chandef_create(chandef, chan, NL80211_CHAN_HT20);
++	enum nl80211_channel_type chan_type =
++		(chan->center_freq == 2484 ||
++		 (chan->flags & IEEE80211_CHAN_NO_OFDM)) ?
++		NL80211_CHAN_NO_HT : NL80211_CHAN_HT20;
++
++	cfg80211_chandef_create(chandef, chan, chan_type);
+ 	if (phy->main_chandef.chan != chan)
+ 		return true;
+ 
