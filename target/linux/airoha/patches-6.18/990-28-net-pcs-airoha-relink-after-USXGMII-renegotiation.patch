@@ -1,0 +1,113 @@
+From: naoki66 <naoki66@163.com>
+Subject: [PATCH] net: pcs: airoha: relink after completed USXGMII renegotiation
+
+Wait for a current in-band partner word and preserve the link edge until
+phylink can apply the new rate. Clear stale RTL826x master/slave status
+along with the reported link speed.
+
+Signed-off-by: naoki66 <naoki66@163.com>
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -401,9 +401,13 @@ static void airoha_pcs_get_state_hsgmii(struct airoha_pcs_priv *priv, int index,
+ static int airoha_pcs_set_usxgmii_speed(struct airoha_pcs_maps *maps,
+ 					int speed);
+ 
+-static void airoha_pcs_get_state_usxgmii(struct airoha_pcs_priv *priv, int index,
++static void airoha_pcs_get_state_usxgmii(struct airoha_pcs_port *port,
++					 unsigned int neg_mode,
+ 					 struct phylink_link_state *state)
+ {
++	struct airoha_pcs_priv *priv = port->priv;
++	int index = port->index;
++	int link_speed = READ_ONCE(port->usxgmii_link_speed);
+ 	const struct airoha_pcs_match_data *data = priv->data;
+ 	struct airoha_pcs_maps *maps = &priv->maps[index];
+ 	u32 an_done = 0, lpa = 0;
+@@ -440,9 +444,20 @@ static void airoha_pcs_get_state_usxgmii(struct airoha_pcs_priv *priv, int index
+ 
+ 	state->link = !!(lpa & MDIO_USXGMII_LINK);
+ 	state->an_complete = !!(an_done & AIROHA_PCS_USXGMII_PCS_AN_COMPLETE);
++	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED && !state->an_complete) {
++		state->link = false;
++		return;
++	}
+ 
+ 	phylink_decode_usxgmii_word(state, lpa);
+ 
++	/* Let phylink reprogram the MAC on a live speed transition. */
++	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED && state->link &&
++	    link_speed != SPEED_UNKNOWN && link_speed != state->speed) {
++		state->link = false;
++		return;
++	}
++
+ 	/* The in-band word only reports the negotiated speed once the MAC PCS
+ 	 * has locked, but the rate adapter has to run at that speed for RX and
+ 	 * TX to work. Program it here, before phylink publishes the link, so
+@@ -512,7 +527,7 @@ static void airoha_pcs_get_state(struct phylink_pcs *pcs,
+ 		airoha_pcs_get_state_hsgmii(priv, port->index, state);
+ 		break;
+ 	case PHY_INTERFACE_MODE_USXGMII:
+-		airoha_pcs_get_state_usxgmii(priv, port->index, state);
++		airoha_pcs_get_state_usxgmii(port, neg_mode, state);
+ 		break;
+ 	case PHY_INTERFACE_MODE_10GBASER:
+ 		airoha_pcs_get_state_10gbaser(priv, port->index, state);
+@@ -1061,6 +1076,9 @@ static void airoha_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 			  AIROHA_PCS_XFI_RXMBI_STOP |
+ 			  AIROHA_PCS_XFI_TXMPI_STOP |
+ 			  AIROHA_PCS_XFI_TXMBI_STOP);
++
++	if (interface == PHY_INTERFACE_MODE_USXGMII)
++		WRITE_ONCE(port->usxgmii_link_speed, speed);
+ }
+ 
+ static void airoha_pcs_link_down(struct phylink_pcs *pcs)
+@@ -1071,6 +1089,8 @@ static void airoha_pcs_link_down(struct phylink_pcs *pcs)
+ 
+ 	maps = &priv->maps[port->index];
+ 
++	WRITE_ONCE(port->usxgmii_link_speed, SPEED_UNKNOWN);
++
+ 	/* MPI MBI disable */
+ 	regmap_set_bits(maps->pcs_mac, AIROHA_PCS_XFI_MAC_XFI_GIB_CFG,
+ 			AIROHA_PCS_XFI_RXMPI_STOP |
+@@ -1087,6 +1107,9 @@ static void airoha_pcs_pre_config(struct phylink_pcs *pcs,
+ 	struct airoha_pcs_maps *maps;
+ 
+ 	maps = &priv->maps[port->index];
++
++	WRITE_ONCE(port->usxgmii_link_speed, SPEED_UNKNOWN);
++
+ 	port->initialized = false;
+ 
+ 	/* Select HSGMII or USXGMII in SCU regs */
+@@ -1515,6 +1538,7 @@ static int airoha_pcs_probe(struct platform_device *pdev)
+ 
+ 		port->priv = priv;
+ 		port->index = index;
++		port->usxgmii_link_speed = SPEED_UNKNOWN;
+ 		port->pcs.poll = true;
+ 		port->pcs.ops = &airoha_pcs_ops;
+ 
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1674,6 +1674,7 @@ struct airoha_pcs_priv {
+ struct airoha_pcs_port {
+ 	struct airoha_pcs_priv *priv;
+ 	int index;
++	int usxgmii_link_speed;
+ 	phy_interface_t interface;
+ 	bool initialized;
+ 
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -3723,6 +3723,7 @@ static int rtl826x_read_status(struct phy_device *phydev)
+ 	phydev->duplex = DUPLEX_UNKNOWN;
+ 	phydev->pause = 0;
+ 	phydev->asym_pause = 0;
++	phydev->master_slave_state = MASTER_SLAVE_STATE_UNKNOWN;
+ 
+ 	ret = genphy_c45_read_link(phydev);
+ 	if (ret)
