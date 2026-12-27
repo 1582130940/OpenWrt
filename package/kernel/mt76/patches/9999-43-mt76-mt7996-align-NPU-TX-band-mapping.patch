@@ -1,0 +1,74 @@
+From: dsanke <dsanke1997@gmail.com>
+Date: Mon, 28 Dec 2026 03:17:47 +0800
+Subject: [PATCH] wifi: mt76: mt7996: align NPU TX offload with the band queues
+
+The MT7996 host TX queues with NPU offload place the 2.4 GHz queue on
+the secondary HIF (PCIe2, ring 21) and share the primary HIF queue
+(PCIe0, ring 18) between 5 GHz and 6 GHz. mt7996_net_fill_forward_path()
+still maps the 6 GHz band to wdma_idx 1 and the other bands to their
+band index, so flow-offloaded 5 GHz and 6 GHz traffic is handed to the
+NPU for the 4 Gbps PCIe2 link while 2.4 GHz uses PCIe0.
+
+Add a load-time npu_tx_band_map parameter. On Gemtek W1700K and XR1710G
+boards, default to map 2, which sends the 2.4 GHz band to wdma_idx 1 and
+5 GHz/6 GHz to wdma_idx 0, matching the host queues. Set it to 0 to keep
+the upstream mapping. This changes the NPU TX forward-path metadata
+only, not RX/RRO routing.
+
+Signed-off-by: dsanke <dsanke1997@gmail.com>
+---
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -3,10 +3,17 @@
+  * Copyright (C) 2022 MediaTek Inc.
+  */
+ 
++#include <linux/of.h>
++
+ #include "mt7996.h"
+ #include "mcu.h"
+ #include "mac.h"
+ 
++static unsigned int npu_tx_band_map = 2;
++module_param(npu_tx_band_map, uint, 0444);
++MODULE_PARM_DESC(npu_tx_band_map,
++		 "NPU TX band map: 0 = upstream, 2 = 2.4G on HIF2, 5G/6G on the main HIF");
++
+ static u32 mt7996_phy_rts_threshold(struct mt7996_phy *phy)
+ {
+ 	struct wiphy *wiphy = phy->mt76->hw->wiphy;
+@@ -4724,6 +4731,20 @@
+ 	return ret;
+ }
+ 
++static u8 mt7996_npu_tx_wdma_idx(struct mt7996_dev *dev, u8 band, u8 band_idx)
++{
++	/* The NPU TX rings follow the host TX queues: band 0 uses the
++	 * secondary HIF ring, bands 1 and 2 share the primary HIF ring.
++	 */
++	if (npu_tx_band_map == 2 && dev->hif2 &&
++	    (of_machine_is_compatible("gemtek,w1700k-ubi") ||
++	     of_machine_is_compatible("gemtek,xr1710g") ||
++	     of_machine_is_compatible("gemtek,xr1710g-ubi")))
++		return band == MT_BAND0 ? 1 : 0;
++
++	return band == MT_BAND2 ? 1 : band_idx;
++}
++
+ static int
+ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 			     struct ieee80211_vif *vif,
+@@ -4762,9 +4783,10 @@
+ 		path->mtk_wdma.wdma_idx = wed->wdma_idx;
+ 	else
+ #endif
+-	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76) &&
+-	    msta_link->wcid.phy_idx == MT_BAND2)
+-		path->mtk_wdma.wdma_idx = 1;
++	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76))
++		path->mtk_wdma.wdma_idx =
++			mt7996_npu_tx_wdma_idx(dev, msta_link->wcid.phy_idx,
++					       link->mt76.band_idx);
+ 	else
+ 		path->mtk_wdma.wdma_idx = link->mt76.band_idx;
+ 	path->mtk_wdma.bss = link->mt76.idx;
