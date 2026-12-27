@@ -1,0 +1,211 @@
+From: Yanghan Ye <yyh94306@gmail.com>
+Subject: [PATCH] wifi: mt76: mt7996: prefer the faster primary HIF for NPU offload
+
+With Airoha EN7581 NPU offload on MT7996, dual-HIF mode routes Band 2
+(6 GHz) RRO/TX traffic onto HIF2 (WFDMA0_PCIE1). On boards where the
+primary HIF is wired to a faster PCIe link than the secondary HIF, this
+caps 6 GHz traffic at the slower link.
+
+Initialize NPU offload before deciding whether to attach HIF2 so non-NPU
+fallbacks still retain dual-HIF mode. When NPU offload is active on an
+MT7996 primary PCI domain supported in single-PCIe mode (0 or 1) and
+HIF2 has strictly lower available PCIe bandwidth than HIF1, skip HIF2,
+clear MT_PCIE_RECOG_ID, pass the matching single-PCIe port type (0 or 1)
+to the NPU, and wire single-HIF NPU TX queues onto WFDMA0 ring 19
+(TXQ 0 / NPU idx 2) and ring 18 (TXQ 1 / NPU idx 0) consistently across
+dma.c, init.c, and npu.c.
+
+Also keep the Gemtek NPU TX band map active when HIF2 is skipped, since
+the single-HIF host queues still place 2.4 GHz on NPU TX ring 2 and
+5/6 GHz on NPU TX ring 0.
+
+The secondary HIF can stay enabled with npu_single_hif=0.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -16,6 +16,11 @@
+ static DEFINE_SPINLOCK(hif_lock);
+ static u32 hif_idx;
+ 
++static bool npu_single_hif = true;
++module_param(npu_single_hif, bool, 0444);
++MODULE_PARM_DESC(npu_single_hif,
++		 "Allow NPU single-HIF mode when the primary link is faster");
++
+ static const struct pci_device_id mt7996_pci_device_table[] = {
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, MT7996_DEVICE_ID) },
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, MT7992_DEVICE_ID) },
+@@ -55,7 +60,24 @@
+ 	return hif;
+ }
+ 
++static bool mt7996_pci_skip_hif2(struct pci_dev *pdev,
++				 struct pci_dev *hif2_dev, bool npu_active)
++{
++	u32 hif1_bw, hif2_bw;
++
++	if (!IS_ENABLED(CONFIG_MT7996_NPU) || !npu_active || !npu_single_hif ||
++	    pdev->device != MT7996_DEVICE_ID ||
++	    (pci_domain_nr(pdev->bus) != 0 && pci_domain_nr(pdev->bus) != 1))
++		return false;
++
++	hif1_bw = pcie_bandwidth_available(pdev, NULL, NULL, NULL);
++	hif2_bw = pcie_bandwidth_available(hif2_dev, NULL, NULL, NULL);
++
++	return hif1_bw && hif2_bw && hif2_bw < hif1_bw;
++}
++
+ static struct mt7996_hif *mt7996_pci_init_hif2(struct pci_dev *pdev,
++					       bool npu_active,
+ 					       struct device **hif_dev)
+ {
+ 	struct pci_dev *tmp_pdev;
+@@ -72,6 +94,16 @@
+ 		tmp_pdev = pci_get_device(PCI_VENDOR_ID_MEDIATEK, MT7990_DEVICE_ID_2, NULL);
+ 	if (!tmp_pdev)
+ 		return NULL;
++
++	if (mt7996_pci_skip_hif2(pdev, tmp_pdev, npu_active)) {
++		dev_info(&pdev->dev,
++			 "skipping slower secondary HIF (%s) for NPU single-HIF mode\n",
++			 pci_name(tmp_pdev));
++		writel(0, pcim_iomap_table(pdev)[0] + MT_PCIE_RECOG_ID);
++		pci_dev_put(tmp_pdev);
++		return NULL;
++	}
++
+ 	pci_dev_put(tmp_pdev);
+ 
+ 	writel(idx | MT_PCIE_RECOG_ID_SEM,
+@@ -142,7 +174,17 @@
+ 
+ 	mdev = &dev->mt76;
+ 	mt7996_wfsys_reset(dev);
+-	hif2 = mt7996_pci_init_hif2(pdev, &dev->hif2_dev);
++
++	ret = mt76_npu_init(mdev, pci_resource_start(pdev, 0),
++			    pci_domain_nr(pdev->bus) ? 3 : 2);
++	if (ret && device_property_present(mdev->dev, "airoha,npu")) {
++		if (ret == -ENODEV)
++			ret = -EPROBE_DEFER;
++		goto free_device;
++	}
++
++	hif2 = mt7996_pci_init_hif2(pdev, mt76_npu_device_active(mdev),
++				    &dev->hif2_dev);
+ 	hif2_dev = dev->hif2_dev ? to_pci_dev(dev->hif2_dev) : NULL;
+ 	if (hif2) {
+ 		if (!device_trylock(&hif2_dev->dev)) {
+@@ -172,13 +214,9 @@
+ 	}
+ 	dev->hif2 = hif2;
+ 
+-	ret = mt76_npu_init(mdev, pci_resource_start(pdev, 0),
+-			    pci_domain_nr(pdev->bus) ? 3 : 2);
+-	if (ret && device_property_present(mdev->dev, "airoha,npu")) {
+-		if (ret == -ENODEV)
+-			ret = -EPROBE_DEFER;
+-		goto free_device;
+-	}
++	if (!dev->hif2 && is_mt7996(mdev) &&
++	    pci_domain_nr(pdev->bus) < 2 && mt76_npu_device_active(mdev))
++		mdev->mmio.npu_type = pci_domain_nr(pdev->bus);
+ 
+ 	ret = mt7996_mmio_wed_init(dev, pdev, false, &irq);
+ 	if (ret < 0)
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -146,6 +146,12 @@
+ 				TXQ_CONFIG(2, WFDMA0, MT_INT_TX_DONE_BAND2,
+ 					   MT7996_TXQ_BAND2);
+ 			}
++		} else if (mt76_npu_device_active(&dev->mt76)) {
++			/* single pcie npu: q0:ring19 (NPU idx2) + q1:ring18 (NPU idx0) */
++			TXQ_CONFIG(0, WFDMA0, MT_INT_TX_DONE_BAND1,
++				   MT7996_TXQ_BAND1);
++			TXQ_CONFIG(1, WFDMA0, MT_INT_TX_DONE_BAND0,
++				   MT7996_TXQ_BAND0);
+ 		} else {
+ 			/* single pcie bn0/1:ring18 bn2:ring19 */
+ 			TXQ_CONFIG(0, WFDMA0, MT_INT_TX_DONE_BAND0,
+@@ -202,7 +208,8 @@
+ 
+ 	/* Tx Data Rings */
+ 	mt76_wr(dev, MT_TXQ_EXT_CTRL(0) + ofs, PREFETCH(0x8));
+-	if (!is_mt7996(&dev->mt76) || dev->hif2)
++	if (!is_mt7996(&dev->mt76) || dev->hif2 ||
++	    mt76_npu_device_active(&dev->mt76))
+ 		mt76_wr(dev, MT_TXQ_EXT_CTRL(1) + ofs, PREFETCH(0x8));
+ 	if (is_mt7996(&dev->mt76))
+ 		mt76_wr(dev, MT_TXQ_EXT_CTRL(2) + ofs, PREFETCH(0x8));
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -831,7 +831,8 @@
+ 	mt7996_init_wiphy_band(mphy->hw, phy);
+ 
+ 	if (is_mt7996(&dev->mt76) &&
+-	    ((band == MT_BAND1 && !dev->hif2) ||
++	    ((band == MT_BAND1 && !dev->hif2 &&
++	      !mt76_npu_device_active(&dev->mt76)) ||
+ 	     (band == MT_BAND2 && mt76_npu_device_active(&dev->mt76)))) {
+ 		int i;
+ 
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -9,6 +9,7 @@
+ #include <linux/soc/airoha/airoha_offload.h>
+ 
+ #include "mt7996.h"
++#include "../dma.h"
+ 
+ static int mt7992_npu_txrx_offload_init(struct mt7996_dev *dev,
+ 					struct airoha_npu *npu)
+@@ -178,7 +179,8 @@
+ 	}
+ 
+ 	/* npu tx */
+-	dma_addr = phy_addr + MT_TXQ_RING_BASE(1) + 0x120;
++	dma_addr = phy_addr + MT_TXQ_RING_BASE(1) +
++		   MT_TXQ_ID(1) * MT_RING_SIZE;
+ 	err = mt76_npu_send_msg(npu, 0, WLAN_FUNC_SET_WAIT_TX_RING_PCIE_ADDR,
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+@@ -187,7 +189,8 @@
+ 		return err;
+ 	}
+ 
+-	dma_addr = phy_addr + MT_TXQ_RING_BASE(0) + 0x150 + hif1_ofs;
++	dma_addr = phy_addr + MT_TXQ_RING_BASE(0) +
++		   MT_TXQ_ID(0) * MT_RING_SIZE + hif1_ofs;
+ 	err = mt76_npu_send_msg(npu, 2, WLAN_FUNC_SET_WAIT_TX_RING_PCIE_ADDR,
+ 				dma_addr, GFP_KERNEL);
+ 	if (err) {
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -4673,12 +4673,12 @@
+ 	return ret;
+ }
+ 
+-static u8 mt7996_npu_tx_wdma_idx(struct mt7996_dev *dev, u8 band, u8 band_idx)
++static u8 mt7996_npu_tx_wdma_idx(u8 band, u8 band_idx)
+ {
+ 	/* The NPU TX rings follow the host TX queues: band 0 uses the
+-	 * secondary HIF ring, bands 1 and 2 share the primary HIF ring.
++	 * second NPU TX ring, bands 1 and 2 share the first one.
+ 	 */
+-	if (npu_tx_band_map == 2 && dev->hif2 &&
++	if (npu_tx_band_map == 2 &&
+ 	    (of_machine_is_compatible("gemtek,w1700k-ubi") ||
+ 	     of_machine_is_compatible("gemtek,xr1710g") ||
+ 	     of_machine_is_compatible("gemtek,xr1710g-ubi")))
+@@ -4727,7 +4727,7 @@
+ #endif
+ 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76))
+ 		path->mtk_wdma.wdma_idx =
+-			mt7996_npu_tx_wdma_idx(dev, msta_link->wcid.phy_idx,
++			mt7996_npu_tx_wdma_idx(msta_link->wcid.phy_idx,
+ 					       link->mt76.band_idx);
+ 	else
+ 		path->mtk_wdma.wdma_idx = link->mt76.band_idx;
