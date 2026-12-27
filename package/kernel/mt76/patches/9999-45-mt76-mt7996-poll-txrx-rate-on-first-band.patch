@@ -1,0 +1,22 @@
+From: nijigenCG <nijigenCG@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7996: run device-wide TXRX_RATE poll only on first band
+
+UNI_ALL_STA_TXRX_RATE queries all stations across the device rather than
+a single radio. Upstream already gates ADM_STAT and MSDU_COUNT behind
+mt7996_mac_work_first_band(); move UNI_ALL_STA_TXRX_RATE into the same
+block to avoid tripling MCU polling traffic across all three bands.
+
+Signed-off-by: nijigenCG <nijigenCG@users.noreply.github.com>
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3654,8 +3654,8 @@
+ 		mt7996_mac_update_stats(phy);
+ 		mt7996_mac_update_ple_stats(phy->dev);
+ 
+-		mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
+ 		if (mt7996_mac_work_first_band(phy)) {
++			mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
+ 			mt7996_mac_airtime_request(phy);
+ 			mt7996_mac_sta_poll(phy->dev);
+ 			mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_ADM_STAT);
