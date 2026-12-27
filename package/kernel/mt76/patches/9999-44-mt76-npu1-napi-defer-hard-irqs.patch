@@ -1,0 +1,25 @@
+From: nijigenCG <nijigenCG@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:50:24 +0800
+Subject: [PATCH] wifi: mt76: enable NAPI defer_hard_irqs on MT7996 NPU1 RX queue
+
+Configure defer_hard_irqs=1 and gro_flush_timeout=20000 ns on MT7996
+MT_RXQ_NPU1 before mt76_napi_enable(). Reduces AP-local uplink NPU1
+interrupts and CPU load with lower loaded ping latency and no forwarding
+regression.
+
+Signed-off-by: nijigenCG <nijigenCG@users.noreply.github.com>
+
+--- a/npu.c
++++ b/npu.c
+@@ -373,6 +373,11 @@
+ 	}
+ 
+ 	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
++	/* Only the NPU1 receive poller, before napi_enable(). */
++	if (qid == MT_RXQ_NPU1 && is_mt7996(dev)) {
++		WRITE_ONCE(dev->napi[qid].gro_flush_timeout, 20000UL);
++		WRITE_ONCE(dev->napi[qid].defer_hard_irqs, 1);
++	}
+ 	set_bit(qid, &dev->napi_registered);
+ 	mt76_npu_fill_rx_queue(dev, q);
+ 	mt76_napi_enable(dev, qid, &dev->napi[qid]);
