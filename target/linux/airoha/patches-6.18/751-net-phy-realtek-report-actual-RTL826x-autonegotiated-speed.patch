@@ -1,0 +1,54 @@
+From 9ea18b2c35d3471d6a968713db46cda5286df0de Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 11 Oct 2026 02:17:20 -0700
+Subject: [PATCH] net: phy: realtek: report actual RTL826x autonegotiated speed
+
+rtl826x_read_status() derives speed and duplex only from the highest
+common advertisement. Those abilities do not reflect a PHY downshift,
+so the reported link can remain 10G or 2.5G after the physical link has
+settled at a lower speed. phy_check_downshift() requires the PHY driver
+to supply the actual speed and cannot detect the difference otherwise.
+
+Read the vendor physical-status register after a successful autoneg
+link-up and reuse the existing Realtek decoder, as done by the RTL822x
+Clause 45 status path. The RTL8261 SDK independently reads the same
+MMD31.0xa434 speed and duplex encoding. Propagate MDIO errors and leave
+forced PMA configuration and the board flow_s recovery path unchanged.
+
+Reset master_slave_state on entry so a link drop does not leave a
+stale master/slave role visible. This corrects status reporting; it does not establish the cause of the
+observed XR1710G one-way failure. In-band USXGMII MAC speed still comes
+from the PCS partner word when no separate rate-matching mode is used.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/phy/realtek/realtek_main.c |   11 +++++++++++
+ 1 file changed, 11 insertions(+), 0 deletions(-)
+
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -3727,6 +3727,7 @@
+ 	phydev->duplex = DUPLEX_UNKNOWN;
+ 	phydev->pause = 0;
+ 	phydev->asym_pause = 0;
++	phydev->master_slave_state = MASTER_SLAVE_STATE_UNKNOWN;
+ 
+ 	ret = genphy_c45_read_link(phydev);
+ 	if (ret)
+@@ -3750,6 +3751,16 @@
+ 			return ret;
+ 	}
+ 
++	if (phydev->link && phydev->autoneg == AUTONEG_ENABLE) {
++		/* Advertisement resolution does not reflect a downshifted link. */
++		status = phy_read_mmd(phydev, MDIO_MMD_VEND2,
++				      RTL822X_VND2_C22_REG(RTL_PHYSR));
++		if (status < 0)
++			return status;
++
++		rtlgen_decode_physr(phydev, status);
++	}
++
+ 	ret = genphy_c45_read_mdix(phydev);
+ 	if (ret)
+ 		return ret;
