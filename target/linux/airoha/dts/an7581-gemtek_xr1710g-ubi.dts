@@ -85,3 +85,18 @@
 	function-enumerator = <4>;
 	active-low;
 };
+
+&gdm1 {
+	nvmem-cells = <&lan_mac 4>;
+	nvmem-cell-names = "mac-address";
+};
+
+&gsw_port1 {
+	nvmem-cells = <&lan_mac 5>;
+	nvmem-cell-names = "mac-address";
+};
+
+&gsw_port2 {
+	nvmem-cells = <&lan_mac 6>;
+	nvmem-cell-names = "mac-address";
+};
