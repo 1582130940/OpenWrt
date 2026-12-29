@@ -1,0 +1,116 @@
+From: M1s4k1 <zhaokunyu@xd.com>
+Date: Tue, 29 Dec 2026 14:11:01 +0800
+Subject: [PATCH] net: airoha: drain residual PPE flows after flowtable unbind
+
+nf_tables destroys a hardware flowtable by unbinding the block callback
+before its asynchronous destroy work issues per-flow FLOW_CLS_DESTROY
+callbacks. By then the driver callback is gone, so the flowtable core
+never destroys the remaining flows and both driver-side entries and PPE
+FOE hardware slots stay behind.
+
+Mark the PPE flow table dirty when the last flow block callback
+is unbound, without doing firmware work in the unbind path. Before the
+next offload command, drain all entries from the flow table through the
+normal PPE removal path under flow_offload_mutex. This releases L2/L4
+entries, L2 subflows, PPE ownership and SMAC references, and invalidates
+their FOE slots.
+
+Signed-off-by: M1s4k1 <zhaokunyu@xd.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4354,6 +4354,14 @@
+ 			return -ENOENT;
+ 
+ 		if (!flow_block_cb_decref(block_cb)) {
++			struct airoha_gdm_dev *gdm_dev = netdev_priv(dev);
++
++			/* Flowtable teardown can drop per-flow destroy callbacks
++			 * after removing the block callback. Mark the PPE flow
++			 * table dirty and drain residual entries before the next
++			 * offload command instead of doing firmware work here.
++			 */
++			WRITE_ONCE(gdm_dev->eth->npu_dirty, true);
+ 			flow_block_cb_remove(block_cb, f);
+ 			list_del(&block_cb->driver_list);
+ 		}
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -789,6 +789,8 @@
+ 
+ 	struct airoha_ppe *ppe;
+ 	struct rhashtable flow_table;
++	/* Flowtable teardown may drop flow callbacks after the block unbind. */
++	bool npu_dirty;
+ 
+ 	spinlock_t updmem_lock;
+ 	u16 updmem_used;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -2694,6 +2694,54 @@
+ 	return 0;
+ }
+ 
++/* Drain residual flowtable entries after FLOW_BLOCK_UNBIND. The flowtable
++ * core can remove the block callback before destroying its flows, leaving
++ * both driver and PPE FOE entries behind. Detach all entries from the flow
++ * table under flow_offload_mutex, then remove each through the normal PPE
++ * helper path so ownership, quarantine and L2 subflows stay consistent.
++ * Freeing is deferred until after the rhashtable walk: a removed node keeps
++ * its ->next pointer, which the walker follows on its next step.
++ */
++static void airoha_ppe_offload_drain(struct airoha_eth *eth)
++{
++	struct airoha_flow_table_entry *e;
++	struct rhashtable_iter hti;
++	struct hlist_head dead;
++	struct hlist_node *n;
++
++	if (!eth->ppe)
++		return;
++
++	INIT_HLIST_HEAD(&dead);
++	rhashtable_walk_enter(&eth->flow_table, &hti);
++	rhashtable_walk_start(&hti);
++	while ((e = rhashtable_walk_next(&hti))) {
++		if (IS_ERR(e)) {
++			/* Table resize: restart the walk, detached entries will
++			 * not be visited again.
++			 */
++			rhashtable_walk_stop(&hti);
++			rhashtable_walk_exit(&hti);
++			rhashtable_walk_enter(&eth->flow_table, &hti);
++			rhashtable_walk_start(&hti);
++			continue;
++		}
++
++		if (rhashtable_remove_fast(&eth->flow_table, &e->node,
++					   airoha_flow_table_params))
++			continue;
++		hlist_add_head(&e->l2_subflow_node, &dead);
++	}
++	rhashtable_walk_stop(&hti);
++	rhashtable_walk_exit(&hti);
++
++	hlist_for_each_entry_safe(e, n, &dead, l2_subflow_node) {
++		hlist_del_init(&e->l2_subflow_node);
++		airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
++		kfree(e);
++	}
++}
++
+ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+ 				    struct airoha_foe_stats64 *stats)
+ {
+@@ -3093,6 +3141,11 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 
++	if (READ_ONCE(eth->npu_dirty)) {
++		WRITE_ONCE(eth->npu_dirty, false);
++		airoha_ppe_offload_drain(eth);
++	}
++
+ 	if (!eth->npu)
+ 		err = airoha_ppe_offload_setup(eth);
+ 	if (!err)
